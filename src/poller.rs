@@ -1176,7 +1176,7 @@ fn is_token_expired(expires_at: Option<i64>) -> bool {
 }
 
 /// Parse an ISO 8601 timestamp string into a SystemTime.
-fn parse_iso8601(s: Option<&str>) -> Option<SystemTime> {
+pub(crate) fn parse_iso8601(s: Option<&str>) -> Option<SystemTime> {
     let s = s?;
     // Strip timezone offset to get "YYYY-MM-DDTHH:MM:SS" or with fractional seconds
     // The API returns formats like "2026-03-05T08:00:00.321598+00:00"
@@ -1216,6 +1216,16 @@ fn parse_datetime_to_unix(s: &str, _fmt: &str) -> Result<u64, ()> {
     let hour: u64 = time_parts[0].parse().map_err(|_| ())?;
     let min: u64 = time_parts[1].parse().map_err(|_| ())?;
     let sec: u64 = time_parts[2].parse().map_err(|_| ())?;
+
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day) || hour >= 24 || min >= 60 || sec >= 60
+    {
+        return Err(());
+    }
+    let month_lengths = [31, 28 + u64::from(is_leap(year)), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day > month_lengths[(month - 1) as usize] {
+        return Err(());
+    }
 
     // Days from year (using a simplified calculation for dates after 1970)
     let mut days: u64 = 0;

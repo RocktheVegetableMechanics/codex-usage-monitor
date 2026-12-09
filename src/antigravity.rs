@@ -43,12 +43,6 @@ struct Bucket {
     reset_ms: Option<u64>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ExporterConfig {
-    poll_interval_sec: f64,
-}
-
 fn read_local_file(path: &Path) -> Result<Vec<u8>, SnapshotError> {
     const LIMIT: u64 = 64 * 1024;
     const REPARSE_POINT: u32 = 0x400;
@@ -73,19 +67,9 @@ fn read_local_file(path: &Path) -> Result<Vec<u8>, SnapshotError> {
 }
 
 pub fn read() -> Result<UsageData, SnapshotError> {
-    let dir = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(dirs::data_local_dir)
-        .ok_or(SnapshotError::Missing)?
-        .join("AGY-Gemini-Pet");
-    let snapshot = read_local_file(&dir.join("snapshot.json"))?;
-    let interval = read_local_file(&dir.join("exporter-config.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<ExporterConfig>(&bytes).ok())
-        .filter(|config| config.poll_interval_sec > 0.0)
-        .map_or(60, |config| config.poll_interval_sec.round().clamp(60.0, 3600.0) as u64);
-    parse(&snapshot, SystemTime::now(), interval)
+    let dir = crate::antigravity_sidecar::cache_dir().ok_or(SnapshotError::Missing)?;
+    let snapshot = read_local_file(&dir.join("quota.json"))?;
+    parse(&snapshot, SystemTime::now(), 60)
 }
 
 fn parse(bytes: &[u8], now: SystemTime, interval: u64) -> Result<UsageData, SnapshotError> {

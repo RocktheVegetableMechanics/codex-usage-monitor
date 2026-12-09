@@ -147,6 +147,7 @@ const IDM_LANG_SIMPLIFIED_CHINESE: u16 = 51;
 const IDM_MODEL_CLAUDE_CODE: u16 = 60;
 const IDM_MODEL_CODEX: u16 = 61;
 const IDM_MODEL_ANTIGRAVITY: u16 = 62;
+const IDM_REGISTER_ANTIGRAVITY: u16 = 63;
 const IDM_SHOW_SESSION_WINDOW: u16 = 71;
 const IDM_SHOW_WEEKLY_WINDOW: u16 = 72;
 const IDM_SHOW_CODEX_SESSION: u16 = 73;
@@ -1214,12 +1215,12 @@ fn schedule_auto_update_check(hwnd: HWND) {
 fn snapshot_status(error: crate::antigravity::SnapshotError, chinese: bool) -> (&'static str, &'static str) {
     use crate::antigravity::SnapshotError::*;
     match (error, chinese) {
-        (Missing, true) => ("未连接", "找不到额度快照。请检查 Antigravity 和额度导出器。"),
-        (Missing, false) => ("No export", "Quota snapshot missing. Check Antigravity and its exporter."),
+        (Missing, true) => ("未连接", "请配置 Antigravity 额度读取，并重启 Antigravity。"),
+        (Missing, false) => ("Not connected", "Set up Antigravity quota and restart Antigravity."),
         (Invalid, true) => ("读取失败", "无法读取额度快照。"),
         (Invalid, false) => ("Read error", "Unable to read the quota snapshot."),
-        (Stale, true) => ("已过期", "额度快照已过期，正在等待导出。"),
-        (Stale, false) => ("Stale", "Quota snapshot expired. Waiting for an export."),
+        (Stale, true) => ("已过期", "请检查 Antigravity 和 Codex Usage Quota 是否正在运行。"),
+        (Stale, false) => ("Stale", "Check that Antigravity and Codex Usage Quota are running."),
         (NoGeminiQuota, true) => ("无额度", "快照中没有 Gemini 的 5 小时或每周额度。"),
         (NoGeminiQuota, false) => ("No quota", "No Gemini 5-hour or weekly quota in the snapshot."),
     }
@@ -3600,6 +3601,25 @@ unsafe extern "system" fn wnd_proc(
                     }
                     save_state_settings();
                 }
+                IDM_REGISTER_ANTIGRAVITY => {
+                    let chinese = lock_state().as_ref()
+                        .is_some_and(|state| state.language == LanguageId::SimplifiedChinese);
+                    match crate::antigravity_sidecar::register() {
+                        Ok(()) => show_info_message(hwnd, "Antigravity", if chinese {
+                            "已启用 Codex Usage Quota。请重启 Antigravity，然后勾选监控服务 → Antigravity。"
+                        } else {
+                            "Codex Usage Quota is enabled. Restart Antigravity, then select Monitored services → Antigravity."
+                        }),
+                        Err(error) => {
+                            diagnose::log_error("register Antigravity sidecar", error);
+                            show_error_message(hwnd, "Antigravity", if chinese {
+                                "无法登记 Antigravity 额度读取。"
+                            } else {
+                                "Could not register Antigravity quota monitoring."
+                            });
+                        }
+                    }
+                }
                 IDM_MODEL_CLAUDE_CODE | IDM_MODEL_CODEX | IDM_MODEL_ANTIGRAVITY => {
                     {
                         let mut state = lock_state();
@@ -3904,6 +3924,14 @@ fn show_context_menu(hwnd: HWND) {
             PCWSTR::from_raw(antigravity_model.as_ptr()),
         );
 
+        let install_quota = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
+            "配置 Antigravity 额度读取…"
+        } else {
+            "Set up Antigravity quota…"
+        });
+        let _ = AppendMenuW(models_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(models_menu, MENU_ITEM_FLAGS(0), IDM_REGISTER_ANTIGRAVITY as usize,
+            PCWSTR::from_raw(install_quota.as_ptr()));
         let models_label = native_interop::wide_str(strings.models);
         let _ = AppendMenuW(
             menu,

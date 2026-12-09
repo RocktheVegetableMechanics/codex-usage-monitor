@@ -26,7 +26,7 @@ This fork is based on [upstream-ray/codex-usage-monitor](https://github.com/upst
 - Windows 10 or Windows 11.
 - Codex CLI or the Codex app installed and signed in.
 - To monitor Claude Code, sign in to its CLI. Credentials in WSL are also supported.
-- Antigravity monitoring reads the local quota snapshot written by the AGY-Gemini-Pet exporter. Keep Antigravity running with the exporter installed. The desktop pet itself can be closed.
+- For Gemini quota, use a signed-in Antigravity App that supports [Sidecars](https://antigravity.google/docs/sidecars/). The quota reader is included in the widget.
 
 ## Download and install
 
@@ -55,6 +55,8 @@ Right-click the widget or its tray icon to open the menu.
 | Usage display | Choose which services show 5-hour quota, and turn the weekly row on or off |
 | Monitored services | Enable Codex, Claude Code, or Antigravity |
 
+For first-time setup, choose **Monitored services → Set up Antigravity quota**, then restart Antigravity and turn on **Antigravity** in the widget. Keep Antigravity running while monitoring quota.
+
 Drag the widget to adjust its position or move it to another taskbar. To select a secondary display, Windows must be set to show a taskbar on that display.
 
 Left-click the tray icon to show or hide the widget. Refresh frequency, quota alerts, startup, and updates are also available from the right-click menu.
@@ -65,7 +67,7 @@ When Codex weekly quota reaches 0%, **Usage display** offers **Use one Codex ban
 
 ## Troubleshooting
 
-- **Antigravity: No export, Read error, Stale, or No quota:** check that the exporter is running and that its local snapshot contains current Gemini data. Hover over the tray icon for details.
+- **Antigravity: Not connected or Stale:** check that Antigravity is running and **Codex Usage Quota** is enabled. If you moved the executable, run setup again and restart Antigravity.
 
 - **Missing credentials (`!`):** sign in to the relevant CLI or app, then refresh the widget.
 - **Network error (`NET` / `网络`):** check your connection and proxy. Usage requests use proxy environment variables first, then the enabled Windows manual proxy. PAC scripts are not supported.

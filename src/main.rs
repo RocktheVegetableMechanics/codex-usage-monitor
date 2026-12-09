@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod antigravity;
+mod antigravity_sidecar;
 mod codex_reset;
 mod diagnose;
 mod localization;
@@ -14,6 +15,12 @@ mod window;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "--antigravity-sidecar") {
+        std::process::exit(antigravity_sidecar::run());
+    }
+    if args.get(1).is_some_and(|arg| arg == "--register-antigravity-sidecar") {
+        std::process::exit(if antigravity_sidecar::register().is_ok() { 0 } else { 1 });
+    }
     let diagnose_enabled = args.iter().any(|arg| arg == "--diagnose");
     if diagnose_enabled {
         match diagnose::init() {

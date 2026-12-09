@@ -1,6 +1,6 @@
 [package]
 name = "codex-usage"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license = "MIT"
 description = "Codex Usage Fork"
@@ -36,6 +36,7 @@ features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Accessibility",
     "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_Security",
