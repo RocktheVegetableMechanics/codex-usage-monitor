@@ -2006,7 +2006,7 @@ fn codex_accent_color(is_dark: bool, color: AccentColor) -> Color {
     match color {
         AccentColor::Orange => claude_accent_color(),
         AccentColor::Blue => Color::from_hex("#4285F4"),
-        AccentColor::Green => Color::from_hex("#34A853"),
+        AccentColor::Green => Color::from_hex("#467A63"),
         AccentColor::Theme if is_dark => Color::from_hex("#F5F5F5"),
         AccentColor::Theme => Color::from_hex("#1F1F1F"),
     }
@@ -2033,8 +2033,8 @@ fn codex_usage_text_color(is_dark: bool, color: AccentColor) -> Color {
         AccentColor::Orange => claude_usage_text_color(is_dark),
         AccentColor::Blue if is_dark => Color::from_hex("#8AB4F8"),
         AccentColor::Blue => Color::from_hex("#1967D2"),
-        AccentColor::Green if is_dark => Color::from_hex("#81C995"),
-        AccentColor::Green => Color::from_hex("#188038"),
+        AccentColor::Green if is_dark => Color::from_hex("#A0C2B4"),
+        AccentColor::Green => codex_accent_color(is_dark, color),
         AccentColor::Theme => codex_accent_color(is_dark, color),
     }
 }
