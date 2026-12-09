@@ -7,8 +7,7 @@
 
 A lightweight Windows taskbar widget for remaining Codex, Claude Code, and Google Antigravity quotas and reset times.
 
-- **Ready-to-run download:** [`fork-v0.1.5`](https://github.com/RocktheVegetableMechanics/codex-usage-monitor/releases/tag/fork-v0.1.5) is the latest published version. Its Antigravity monitor uses Sidecar. The instructions below cover this release.
-- **Build from source:** The [`maintenance/antigravity-cli` branch](https://github.com/RocktheVegetableMechanics/codex-usage-monitor/tree/maintenance/antigravity-cli) uses the official Antigravity CLI (1.5.22 or later), adds optional automatic refresh, and updates the Codex green to `#467A63`. See that branch for build and setup instructions.
+[Download the latest release](https://github.com/RocktheVegetableMechanics/codex-usage-monitor/releases/latest)
 
 ![Codex Usage with an orange segmented bar and a Chinese reset countdown](.github/taskbar-preview.png)
 
@@ -17,33 +16,42 @@ This fork is based on [upstream-ray/codex-usage-monitor](https://github.com/upst
 ## Features
 
 - Shows remaining quota and reset times for the 5-hour and weekly windows your account reports.
-- Segmented or continuous bars with a countdown or a reset time. Single rows are centered and can keep their original height or stretch.
-- Default, orange, blue, and green for Codex. Antigravity has blue (default `#93A9D1`), blue violet, and rainbow.
+- Segmented or continuous bars with a countdown or a reset time. When a service has one visible row, the bar and its label are centered together. You can keep the original bar height or stretch it.
+- Default, orange, blue, and green (`#467A63`) for Codex. Antigravity has blue (default `#93A9D1`), blue violet, and rainbow. Rainbow works with both bar styles.
 - A taskbar display selector that remembers your chosen monitor and restores placement after taskbar changes, with support for different scaling settings across monitors.
 - Simplified Chinese and the upstream language options.
-- Optional Claude Code and Google Antigravity monitoring, low-quota alerts, and separate 5-hour display switches.
+- Codex is enabled by default. You can also enable Claude Code and Google Antigravity, set low-quota alerts, and choose which services show the 5-hour row.
 - Codex and Claude Code quota requests can use the Windows manual proxy when no proxy environment variable is set.
 
 ## Requirements
 
 - Windows 10 or Windows 11.
 - For Codex, sign in to the Codex CLI or app.
-- To monitor Claude Code, sign in to its CLI. Credentials in WSL are also supported.
-- For Gemini quota, use a signed-in Antigravity App that supports [Sidecars](https://antigravity.google/docs/sidecars/). The quota reader is included in the widget.
+- For Claude Code, sign in to its CLI on Windows or in WSL. A Claude Desktop login alone is insufficient.
+- For Antigravity, install the [official Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) version 1.5.22 or later and sign in with `agy`. [Quota lookup](https://antigravity.google/docs/cli/commands/usage/) requires a signed-in account.
 
 ## Download and install
 
-Download `codex-usage.exe` from this fork's [latest release](https://github.com/RocktheVegetableMechanics/codex-usage-monitor/releases/latest) and run it from a folder you can write to.
+Download `codex-usage.exe` from the [latest release](https://github.com/RocktheVegetableMechanics/codex-usage-monitor/releases/latest) and run it from a folder you can write to. To upgrade a portable copy, exit the widget and replace its executable. Your settings carry over.
 
-If you use this fork's former `v1.10.0` release, download and replace the executable once to switch to the new version series. Existing settings are preserved. The old release remains available as a historical record.
-
-For a per-user installation with a Start menu shortcut, download `install.ps1` from the same release and run:
+For a per-user installation with a Start menu shortcut, download `install.ps1` from the same release and run it in PowerShell.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The installer checks the download and installs to `%LOCALAPPDATA%\Programs\CodexUsage` without administrator access. This fork is distributed through GitHub Releases; the WinGet package `Ray.CodexUsage` belongs to the upstream project.
+The installer verifies the download and installs to `%LOCALAPPDATA%\Programs\CodexUsage` without administrator access.
+
+## Build from source
+
+Build on Windows with Rust and the MSVC C++ build tools.
+
+```powershell
+cargo test --locked
+cargo build --release --locked
+```
+
+Run `target\release\codex-usage.exe`.
 
 ## Use
 
@@ -58,7 +66,7 @@ Right-click the widget or its tray icon to open the menu.
 | Usage display | Choose which services show 5-hour quota, and turn the weekly row on or off |
 | Monitored services | Enable Codex, Claude Code, or Antigravity |
 
-For first-time setup, choose **Monitored services → Set up Antigravity quota**, then restart Antigravity and turn on **Antigravity** in the widget. Keep Antigravity running while monitoring quota.
+Enable **Antigravity** under **Monitored services**, then choose **Antigravity refresh → Refresh now**. The widget reads Gemini quota from `agy usage --json`. Refresh is manual by default. Turn on **Automatic refresh** in the same submenu to use the widget's refresh interval.
 
 Drag the widget to adjust its position or move it to another taskbar. To select a secondary display, Windows must be set to show a taskbar on that display.
 
@@ -70,25 +78,12 @@ When Codex weekly quota reaches 0%, **Usage display** offers **Use one Codex ban
 
 ## Troubleshooting
 
-- **Antigravity: Not connected or Stale:** check that Antigravity is running and **Codex Usage Quota** is enabled. If you moved the executable, run setup again and restart Antigravity.
-
-- **Missing credentials (`!`):** sign in to the relevant CLI or app, then refresh the widget.
+- **Antigravity quota unavailable:** run `agy --version` and `agy usage --json` in a terminal to check the CLI. If a refresh fails, the last successful reading for the current quota period can stay visible with a `~`. The tray tooltip shows the last successful update.
+- **Codex or Claude Code shows `!`:** sign in again, then refresh the widget.
 - **Codex or Claude Code shows a network error (`NET` / `网络`):** check your connection and proxy. These requests use proxy environment variables first, then the enabled Windows manual proxy.
 - **Missing secondary taskbar:** enable taskbars on all displays in Windows taskbar settings, then select **Taskbar display** again.
-- **Update download fails:** download the executable from this fork's [Releases](https://github.com/RocktheVegetableMechanics/codex-usage-monitor/releases) page and replace the old copy after exiting it.
 
 For more help, see [Troubleshooting](docs/troubleshooting.md). To report a problem, open an [issue in this fork](https://github.com/RocktheVegetableMechanics/codex-usage-monitor/issues) with your Windows version, display scaling settings, and steps to reproduce it. Do not include credentials or tokens.
-
-## Build and contribute
-
-Build on Windows with Rust and the MSVC C++ build tools:
-
-```powershell
-cargo test --locked
-cargo build --release --locked
-```
-
-The executable is created at `target\release\codex-usage.exe`. Issues and pull requests for this fork are welcome; keep changes focused and describe how you checked them.
 
 ## Uninstall
 

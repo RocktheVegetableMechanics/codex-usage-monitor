@@ -1,6 +1,6 @@
 # Troubleshooting Codex Usage
 
-## Taskbar error labels
+## Codex and Claude Code error labels
 
 Codex Usage keeps authentication failures separate from transient service failures:
 
@@ -13,6 +13,10 @@ Codex Usage keeps authentication failures separate from transient service failur
 | `错误` | `ERR` | Invalid or unsupported response | Enable diagnostics and inspect the log |
 
 Authentication failures pause provider polling until the credential source changes, preventing repeated login notifications. Transient failures use exponential backoff up to the configured refresh interval.
+
+## Antigravity quota
+
+Install the official Antigravity CLI 1.5.22 or later and sign in with `agy`. In the widget, choose **Monitored services → Antigravity refresh → Refresh now**. Turn on **Automatic refresh** in the same submenu if you want periodic updates. If a query fails, the tray tooltip shows the reason and the time of the last successful query, when available.
 
 ## Diagnostic log
 
