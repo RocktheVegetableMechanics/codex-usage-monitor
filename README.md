@@ -5,7 +5,10 @@
 
 # Codex Usage Fork
 
-A lightweight Windows taskbar widget that shows your remaining Codex quota and when it resets. It stays directly in the taskbar, so you can check your balance at a glance.
+A lightweight Windows taskbar widget for remaining Codex, Claude Code, and Google Antigravity quotas and reset times.
+
+- **Ready-to-run download:** [`fork-v0.1.5`](https://github.com/RocktheVegetableMechanics/codex-usage-monitor/releases/tag/fork-v0.1.5) is the latest published version. Its Antigravity monitor uses Sidecar. The instructions below cover this release.
+- **Build from source:** The [`maintenance/antigravity-cli` branch](https://github.com/RocktheVegetableMechanics/codex-usage-monitor/tree/maintenance/antigravity-cli) uses the official Antigravity CLI (1.5.22 or later), adds optional automatic refresh, and updates the Codex green to `#467A63`. See that branch for build and setup instructions.
 
 ![Codex Usage with an orange segmented bar and a Chinese reset countdown](.github/taskbar-preview.png)
 
@@ -13,18 +16,18 @@ This fork is based on [upstream-ray/codex-usage-monitor](https://github.com/upst
 
 ## Features
 
-- Remaining quota for the 5-hour and weekly windows. Both the bar and percentage decrease from 100% to 0% as you use the service.
-- Four display modes: segmented or continuous bars, each with a countdown or reset time.
-- Default, orange, blue, and green colors for Codex.
+- Shows remaining quota and reset times for the 5-hour and weekly windows your account reports.
+- Segmented or continuous bars with a countdown or a reset time. Single rows are centered and can keep their original height or stretch.
+- Default, orange, blue, and green for Codex. Antigravity has blue (default `#93A9D1`), blue violet, and rainbow.
 - A taskbar display selector that remembers your chosen monitor and restores placement after taskbar changes, with support for different scaling settings across monitors.
 - Simplified Chinese and the upstream language options.
 - Optional Claude Code and Google Antigravity monitoring, low-quota alerts, and separate 5-hour display switches.
-- Windows system proxy support for usage requests when no proxy environment variable is set.
+- Codex and Claude Code quota requests can use the Windows manual proxy when no proxy environment variable is set.
 
 ## Requirements
 
 - Windows 10 or Windows 11.
-- Codex CLI or the Codex app installed and signed in.
+- For Codex, sign in to the Codex CLI or app.
 - To monitor Claude Code, sign in to its CLI. Credentials in WSL are also supported.
 - For Gemini quota, use a signed-in Antigravity App that supports [Sidecars](https://antigravity.google/docs/sidecars/). The quota reader is included in the widget.
 
@@ -51,7 +54,7 @@ Right-click the widget or its tray icon to open the menu.
 | Display mode | Bar style, countdown or reset time, and single-row bar height |
 | Color | Separate palettes for Codex and Antigravity |
 | Taskbar display | The monitor whose taskbar hosts the widget |
-| Language | The interface language, including Simplified Chinese |
+| Settings → Language | The interface language, including Simplified Chinese |
 | Usage display | Choose which services show 5-hour quota, and turn the weekly row on or off |
 | Monitored services | Enable Codex, Claude Code, or Antigravity |
 
@@ -70,7 +73,7 @@ When Codex weekly quota reaches 0%, **Usage display** offers **Use one Codex ban
 - **Antigravity: Not connected or Stale:** check that Antigravity is running and **Codex Usage Quota** is enabled. If you moved the executable, run setup again and restart Antigravity.
 
 - **Missing credentials (`!`):** sign in to the relevant CLI or app, then refresh the widget.
-- **Network error (`NET` / `网络`):** check your connection and proxy. Usage requests use proxy environment variables first, then the enabled Windows manual proxy. PAC scripts are not supported.
+- **Codex or Claude Code shows a network error (`NET` / `网络`):** check your connection and proxy. These requests use proxy environment variables first, then the enabled Windows manual proxy.
 - **Missing secondary taskbar:** enable taskbars on all displays in Windows taskbar settings, then select **Taskbar display** again.
 - **Update download fails:** download the executable from this fork's [Releases](https://github.com/RocktheVegetableMechanics/codex-usage-monitor/releases) page and replace the old copy after exiting it.
 
