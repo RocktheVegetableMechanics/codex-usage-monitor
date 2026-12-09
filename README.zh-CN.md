@@ -18,14 +18,15 @@ Codex Usage 是一个轻量的 Windows 任务栏组件，用于显示 Codex 剩�
 - Codex 支持默认、橙色、蓝色和绿色四种配色。
 - 可选择组件所在的显示屏任务栏，任务栏变化后自动恢复到所选显示屏；支持各显示屏使用不同的缩放比例。
 - 保留简体中文及上游提供的其他语言。
-- 可选监控 Claude Code 和 Google Antigravity，支持低额度提醒，以及单独显示或隐藏各额度行。
+- 可选监控 Claude Code 和 Google Antigravity，支持低额度提醒，各服务可单独设置是否显示 5 小时额度。
 - 查询额度时，若未设置代理环境变量，则使用 Windows 系统代理。
 
 ## 使用要求
 
 - Windows 10 或 Windows 11。
 - 已安装并登录 Codex CLI 或 Codex 应用。
-- 如需监控 Claude Code 或 Antigravity，还需安装并登录对应服务。也支持读取 WSL 中的 Claude Code 登录信息。
+- 监控 Claude Code 需要登录其 CLI，也支持 WSL 中的登录信息。
+- Antigravity 额度由 AGY-Gemini-Pet 的导出器写入本地快照。请保持 Antigravity 和导出器运行，桌宠窗口可以关闭。
 
 ## 下载安装
 
@@ -47,11 +48,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 | 选项 | 用途 |
 | --- | --- |
-| 显示模式 | 选择进度条样式，以及倒计时或重置时间 |
-| 颜色 | 选择 Codex 进度条和文字的颜色 |
+| 显示模式 | 选择进度条样式、倒计时或重置时间，以及单行条高 |
+| 颜色 | 分别选择 Codex 和 Antigravity 的配色 |
 | 显示屏任务栏 | 选择组件所在的显示屏 |
 | 语言 | 切换界面语言，包括简体中文 |
-| 显示额度 | 显示 5 小时额度、每周额度或两者 |
+| 显示额度 | 分别设置各服务的 5 小时额度显示，并开关每周额度 |
 | 监控服务 | 启用 Codex、Claude Code 或 Antigravity |
 
 拖动组件可调整位置，也可将其移到另一条任务栏。选择副屏前，需在 Windows 设置中开启该显示屏的任务栏。
@@ -60,7 +61,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 设置会自动保存在 `%APPDATA%\CodexUsage\settings.json`。本分支与上游程序共用此文件，请每次只运行其中一个版本。
 
+Codex 每周额度剩余 0% 时，可在「显示额度」菜单中选择「使用一次 Codex 储备重置」。这需要 Codex CLI 登录的账号有可用的储备重置。使用前会弹窗确认。
+
 ## 常见问题
+
+- **Antigravity 提示未连接、读取失败、已过期或无额度**：检查导出器是否运行、本地快照是否含有最新的 Gemini 额度。将鼠标悬停在托盘图标上可查看详情。
 
 - **提示未登录（`!`）**：登录对应的 CLI 或应用后，刷新组件。
 - **提示网络错误（`网络` / `NET`）**：检查网络和代理。查询额度时优先使用代理环境变量，其次使用已启用的 Windows 手动代理；暂不支持 PAC 脚本。

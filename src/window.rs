@@ -56,7 +56,10 @@ struct AppState {
     language_override: Option<LanguageId>,
     language: LanguageId,
     display_mode: DisplayMode,
+    stretch_single_row: bool,
     accent_color: AccentColor,
+    antigravity_color: AntigravityColor,
+    reset_in_progress: bool,
     install_channel: InstallChannel,
 
     session_percent: f64,
@@ -76,6 +79,8 @@ struct AppState {
     show_codex: bool,
     show_antigravity: bool,
     show_session_window: bool,
+    show_codex_session: bool,
+    show_antigravity_session: bool,
     show_weekly_window: bool,
     alert_threshold_percent: u8,
     notified_quota_windows: BTreeSet<String>,
@@ -144,6 +149,8 @@ const IDM_MODEL_CODEX: u16 = 61;
 const IDM_MODEL_ANTIGRAVITY: u16 = 62;
 const IDM_SHOW_SESSION_WINDOW: u16 = 71;
 const IDM_SHOW_WEEKLY_WINDOW: u16 = 72;
+const IDM_SHOW_CODEX_SESSION: u16 = 73;
+const IDM_SHOW_ANTIGRAVITY_SESSION: u16 = 74;
 const IDM_ALERT_OFF: u16 = 80;
 const IDM_ALERT_10: u16 = 81;
 const IDM_ALERT_20: u16 = 82;
@@ -152,11 +159,31 @@ const IDM_DISPLAY_SEGMENTED_COUNTDOWN: u16 = 90;
 const IDM_DISPLAY_CONTINUOUS_COUNTDOWN: u16 = 91;
 const IDM_DISPLAY_SEGMENTED_RESET: u16 = 92;
 const IDM_DISPLAY_CONTINUOUS_RESET: u16 = 93;
+const IDM_SINGLE_ROW_NORMAL: u16 = 94;
+const IDM_SINGLE_ROW_STRETCH: u16 = 95;
 const IDM_COLOR_THEME: u16 = 100;
 const IDM_COLOR_ORANGE: u16 = 101;
 const IDM_COLOR_BLUE: u16 = 102;
 const IDM_COLOR_GREEN: u16 = 103;
+const IDM_BANKED_RESET: u16 = 107;
 const IDM_TASKBAR_BASE: u16 = 200;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AntigravityColor {
+    #[default]
+    Blue,
+    Violet,
+    Rainbow,
+}
+
+impl AntigravityColor {
+    const OPTIONS: [(Self, u16, &'static str, &'static str); 3] = [
+        (Self::Blue, 104, "蓝色", "Blue"),
+        (Self::Violet, 105, "蓝紫", "Blue violet"),
+        (Self::Rainbow, 106, "彩虹", "Rainbow"),
+    ];
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -246,6 +273,7 @@ impl DisplayMode {
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
 const WM_APP_TASKBAR_RECOVERY: u32 = WM_APP + 4;
+const WM_APP_BANKED_RESET_COMPLETE: u32 = WM_APP + 5;
 const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
 
 /// How often the watchdog thread polls for an explorer.exe restart (which
@@ -439,7 +467,11 @@ struct SettingsFile {
     #[serde(default)]
     display_mode: DisplayMode,
     #[serde(default)]
+    stretch_single_row: bool,
+    #[serde(default)]
     accent_color: AccentColor,
+    #[serde(default)]
+    antigravity_color: AntigravityColor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_update_check_unix: Option<u64>,
     #[serde(default = "default_widget_visible")]
@@ -452,6 +484,10 @@ struct SettingsFile {
     show_antigravity: bool,
     #[serde(default = "default_show_usage_window")]
     show_session_window: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    show_codex_session: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    show_antigravity_session: Option<bool>,
     #[serde(default = "default_show_usage_window")]
     show_weekly_window: bool,
     #[serde(default)]
@@ -469,13 +505,17 @@ impl Default for SettingsFile {
             poll_interval_ms: default_poll_interval(),
             language: None,
             display_mode: DisplayMode::default(),
+            stretch_single_row: false,
             accent_color: AccentColor::default(),
+            antigravity_color: AntigravityColor::default(),
             last_update_check_unix: None,
             widget_visible: true,
             show_claude_code: false,
             show_codex: true,
             show_antigravity: false,
             show_session_window: true,
+            show_codex_session: None,
+            show_antigravity_session: None,
             show_weekly_window: true,
             alert_threshold_percent: 0,
             notified_quota_windows: Vec::new(),
@@ -565,8 +605,20 @@ fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
     if !settings.show_claude_code && !settings.show_codex && !settings.show_antigravity {
         settings.show_codex = true;
     }
-    if !settings.show_session_window && !settings.show_weekly_window {
-        settings.show_session_window = true;
+    let codex_session = settings.show_codex_session.get_or_insert(settings.show_session_window);
+    let antigravity_session = settings.show_antigravity_session.get_or_insert(settings.show_session_window);
+    if !settings.show_weekly_window
+        && !(settings.show_claude_code && settings.show_session_window
+            || settings.show_codex && *codex_session
+            || settings.show_antigravity && *antigravity_session)
+    {
+        if settings.show_claude_code {
+            settings.show_session_window = true;
+        } else if settings.show_codex {
+            *codex_session = true;
+        } else {
+            *antigravity_session = true;
+        }
     }
     if !matches!(settings.alert_threshold_percent, 0 | 10 | 20 | 30) {
         settings.alert_threshold_percent = 0;
@@ -598,13 +650,17 @@ fn save_state_settings() {
                 .language_override
                 .map(|language| language.code().to_string()),
             display_mode: s.display_mode,
+            stretch_single_row: s.stretch_single_row,
             accent_color: s.accent_color,
+            antigravity_color: s.antigravity_color,
             last_update_check_unix: s.last_update_check_unix,
             widget_visible: s.widget_visible,
             show_claude_code: s.show_claude_code,
             show_codex: s.show_codex,
             show_antigravity: s.show_antigravity,
             show_session_window: s.show_session_window,
+            show_codex_session: Some(s.show_codex_session),
+            show_antigravity_session: Some(s.show_antigravity_session),
             show_weekly_window: s.show_weekly_window,
             alert_threshold_percent: s.alert_threshold_percent,
             notified_quota_windows: s.notified_quota_windows.iter().cloned().collect(),
@@ -638,7 +694,62 @@ fn service_tooltip(
     if show_weekly_window {
         parts.push(format!("7d {weekly_text}"));
     }
+    if parts.is_empty() {
+        return String::new();
+    }
     format!("{service}: {}", parts.join(" | "))
+}
+
+fn short_rows(enabled: [bool; 3], preferred: [bool; 3], present: [bool; 3]) -> [bool; 3] {
+    std::array::from_fn(|i| enabled[i] && preferred[i] && present[i])
+}
+
+impl AppState {
+    fn enabled_services(&self) -> [bool; 3] {
+        [self.show_claude_code, self.show_codex, self.show_antigravity]
+    }
+
+    fn short_preferences(&self) -> [bool; 3] {
+        [self.show_session_window, self.show_codex_session, self.show_antigravity_session]
+    }
+
+    fn usage_rows(&self) -> [[bool; 3]; 2] {
+        let enabled = self.enabled_services();
+        let data = self.data.as_ref().filter(|_| self.last_poll_ok);
+        let providers = data.map_or([None; 3], |data| [
+            data.claude_code.as_ref(), data.codex.as_ref(), data.antigravity.as_ref(),
+        ]);
+        let mut short = short_rows(enabled, self.short_preferences(), providers.map(|usage|
+            usage.map_or(!self.show_weekly_window, |usage| usage.session.present)
+        ));
+        let weekly = std::array::from_fn(|i| enabled[i] && self.show_weekly_window
+            && providers[i].map_or(true, |usage| usage.weekly.present));
+        // Keep a status line when the chosen periods are absent for every service.
+        if !short.into_iter().chain(weekly).any(|visible| visible) {
+            if self.show_weekly_window {
+                return [short, enabled];
+            }
+            short = short_rows(enabled, self.short_preferences(), [true; 3]);
+        }
+        [short, weekly]
+    }
+
+    fn keep_one_period(&mut self) {
+        if !self.show_weekly_window && !short_rows(
+            self.enabled_services(), self.short_preferences(), [true; 3]
+        ).into_iter().any(|enabled| enabled) {
+            self.show_weekly_window = true;
+        }
+    }
+
+    fn can_redeem_codex_reset(&self) -> bool {
+        self.show_codex && self.last_poll_ok && !self.reset_in_progress
+            && self.data.as_ref().and_then(|data| data.codex.as_ref()).is_some_and(|usage| {
+                let weekly = &usage.weekly;
+                weekly.present && weekly.percentage >= 100.0
+                    && weekly.resets_at.is_none_or(|time| time > SystemTime::now())
+            })
+    }
 }
 
 fn claude_code_menu_label(
@@ -768,6 +879,9 @@ fn append_quota_alert(
     window_label: &str,
     section: &crate::models::UsageSection,
 ) {
+    if !section.is_current(SystemTime::now()) {
+        return;
+    }
     let prefix = format!("{provider_key}:{window_key}:");
     let reset_key = section
         .resets_at
@@ -813,13 +927,14 @@ fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
         Some(s) if s.last_poll_ok => {
             let mut services = Vec::new();
             let strings = s.language.strings();
+            let [short, weekly] = s.usage_rows();
             if s.show_claude_code {
                 services.push(service_tooltip(
                     strings.claude_code_model,
                     &s.session_text,
                     &s.weekly_text,
-                    s.show_session_window,
-                    s.show_weekly_window,
+                    short[0],
+                    weekly[0],
                 ));
             }
             if s.show_codex {
@@ -827,19 +942,25 @@ fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
                     strings.codex_model,
                     &s.codex_session_text,
                     &s.codex_weekly_text,
-                    s.show_session_window,
-                    s.show_weekly_window,
+                    short[1],
+                    weekly[1],
                 ));
             }
             if s.show_antigravity {
-                services.push(service_tooltip(
+                let chinese = s.language == LanguageId::SimplifiedChinese;
+                if let Some(error) = s.data.as_ref().and_then(|data| data.antigravity_error) {
+                    services.push(format!("{}: {}", strings.antigravity_model, snapshot_status(error, chinese).1));
+                } else {
+                    services.push(service_tooltip(
                     strings.antigravity_model,
                     &s.antigravity_session_text,
                     &s.antigravity_weekly_text,
-                    s.show_session_window,
-                    s.show_weekly_window,
-                ));
+                        short[2],
+                        weekly[2],
+                    ));
+                }
             }
+            services.retain(|line| !line.is_empty());
             Some(tray_icon::TrayIconData {
                 tooltip: if services.is_empty() {
                     strings.window_title.to_string()
@@ -1090,6 +1211,20 @@ fn schedule_auto_update_check(hwnd: HWND) {
     }
 }
 
+fn snapshot_status(error: crate::antigravity::SnapshotError, chinese: bool) -> (&'static str, &'static str) {
+    use crate::antigravity::SnapshotError::*;
+    match (error, chinese) {
+        (Missing, true) => ("未连接", "找不到额度快照。请检查 Antigravity 和额度导出器。"),
+        (Missing, false) => ("No export", "Quota snapshot missing. Check Antigravity and its exporter."),
+        (Invalid, true) => ("读取失败", "无法读取额度快照。"),
+        (Invalid, false) => ("Read error", "Unable to read the quota snapshot."),
+        (Stale, true) => ("已过期", "额度快照已过期，正在等待导出。"),
+        (Stale, false) => ("Stale", "Quota snapshot expired. Waiting for an export."),
+        (NoGeminiQuota, true) => ("无额度", "快照中没有 Gemini 的 5 小时或每周额度。"),
+        (NoGeminiQuota, false) => ("No quota", "No Gemini 5-hour or weekly quota in the snapshot."),
+    }
+}
+
 fn refresh_usage_texts(state: &mut AppState) {
     if !state.last_poll_ok {
         return;
@@ -1102,69 +1237,54 @@ fn refresh_usage_texts(state: &mut AppState) {
         return;
     };
 
+    let format = |section: &crate::models::UsageSection, kind| {
+        if section.present {
+            (section.percentage, poller::format_line(section, strings, chinese, show_reset_time, kind))
+        } else {
+            (100.0, "--".to_string())
+        }
+    };
     if let Some(claude_code) = data.claude_code.as_ref() {
-        state.session_text = poller::format_line(
-            &claude_code.session,
-            strings,
-            chinese,
-            show_reset_time,
-            poller::UsageWindowKind::Session,
-        );
-        state.weekly_text = poller::format_line(
-            &claude_code.weekly,
-            strings,
-            chinese,
-            show_reset_time,
-            poller::UsageWindowKind::Weekly,
-        );
+        (state.session_percent, state.session_text) =
+            format(&claude_code.session, poller::UsageWindowKind::Session);
+        (state.weekly_percent, state.weekly_text) =
+            format(&claude_code.weekly, poller::UsageWindowKind::Weekly);
     } else if state.show_claude_code {
-        state.session_text = "!".to_string();
-        state.weekly_text = "!".to_string();
+        (state.session_percent, state.session_text) = (100.0, "!".to_string());
+        (state.weekly_percent, state.weekly_text) = (100.0, "!".to_string());
     }
 
     if let Some(codex) = data.codex.as_ref() {
-        state.codex_session_text = poller::format_line(
-            &codex.session,
-            strings,
-            chinese,
-            show_reset_time,
-            poller::UsageWindowKind::Session,
-        );
-        state.codex_weekly_text = poller::format_line(
-            &codex.weekly,
-            strings,
-            chinese,
-            show_reset_time,
-            poller::UsageWindowKind::Weekly,
-        );
+        (state.codex_session_percent, state.codex_session_text) =
+            format(&codex.session, poller::UsageWindowKind::Session);
+        (state.codex_weekly_percent, state.codex_weekly_text) =
+            format(&codex.weekly, poller::UsageWindowKind::Weekly);
     } else if state.show_codex {
-        state.codex_session_text = "!".to_string();
-        state.codex_weekly_text = "!".to_string();
+        (state.codex_session_percent, state.codex_session_text) = (100.0, "!".to_string());
+        (state.codex_weekly_percent, state.codex_weekly_text) = (100.0, "!".to_string());
     }
 
     if let Some(antigravity) = data.antigravity.as_ref() {
-        state.antigravity_session_text = poller::format_line(
-            &antigravity.session,
-            strings,
-            chinese,
-            show_reset_time,
-            poller::UsageWindowKind::Session,
-        );
-        state.antigravity_weekly_text =
-            if antigravity.weekly.resets_at.is_none() && antigravity.weekly.percentage == 0.0 {
-                "--".to_string()
+        let now = SystemTime::now();
+        let format = |section: &crate::models::UsageSection, kind| {
+            if section.is_current(now) {
+                (section.percentage, poller::format_line(section, strings, chinese, show_reset_time, kind))
+            } else if section.present {
+                (100.0, if chinese { "待更新" } else { "Waiting" }.to_string())
             } else {
-                poller::format_line(
-                    &antigravity.weekly,
-                    strings,
-                    chinese,
-                    show_reset_time,
-                    poller::UsageWindowKind::Weekly,
-                )
-            };
+                (100.0, "--".to_string())
+            }
+        };
+        (state.antigravity_session_percent, state.antigravity_session_text) =
+            format(&antigravity.session, poller::UsageWindowKind::Session);
+        (state.antigravity_weekly_percent, state.antigravity_weekly_text) =
+            format(&antigravity.weekly, poller::UsageWindowKind::Weekly);
     } else if state.show_antigravity {
-        state.antigravity_session_text = "!".to_string();
-        state.antigravity_weekly_text = "!".to_string();
+        let label = data.antigravity_error.map_or("--", |error| snapshot_status(error, chinese).0);
+        state.antigravity_session_percent = 100.0;
+        state.antigravity_weekly_percent = 100.0;
+        state.antigravity_session_text = label.to_string();
+        state.antigravity_weekly_text = label.to_string();
     }
 }
 
@@ -1215,6 +1335,73 @@ fn show_update_prompt(hwnd: HWND, strings: Strings, release: &ReleaseDescriptor)
             PCWSTR::from_raw(title_wide.as_ptr()),
             MB_YESNO | MB_ICONQUESTION,
         ) == IDYES
+    }
+}
+
+fn begin_banked_reset(hwnd: HWND) {
+    let chinese = {
+        let mut state = lock_state();
+        let Some(s) = state.as_mut().filter(|s| s.can_redeem_codex_reset()) else {
+            return;
+        };
+        s.reset_in_progress = true;
+        s.language == LanguageId::SimplifiedChinese
+    };
+    let title = native_interop::wide_str("Codex");
+    let message = native_interop::wide_str(if chinese {
+        "Codex 每周额度已耗尽。使用一次储备重置？重置可能调整下一次额度刷新时间。"
+    } else {
+        "Your Codex weekly quota is exhausted. Use one banked reset? This may change the next reset time."
+    });
+    let confirmed = unsafe {
+        MessageBoxW(
+            hwnd, PCWSTR::from_raw(message.as_ptr()), PCWSTR::from_raw(title.as_ptr()),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+        ) == IDYES
+    };
+    if !confirmed {
+        if let Some(s) = lock_state().as_mut() {
+            s.reset_in_progress = false;
+        }
+        return;
+    }
+    let hwnd = SendHwnd::from_hwnd(hwnd);
+    std::thread::spawn(move || {
+        use crate::codex_reset::Outcome;
+        let code = match crate::codex_reset::redeem_one() {
+            Outcome::Reset => 0,
+            Outcome::NoCredit => 1,
+            Outcome::NotExhausted => 2,
+            Outcome::Unavailable => 3,
+            Outcome::Unknown => 4,
+        };
+        unsafe {
+            let _ = PostMessageW(hwnd.to_hwnd(), WM_APP_BANKED_RESET_COMPLETE, WPARAM(code), LPARAM(0));
+        }
+    });
+}
+
+fn finish_banked_reset(hwnd: HWND, code: usize) {
+    let chinese = lock_state().as_ref().is_some_and(|s| s.language == LanguageId::SimplifiedChinese);
+    let text = match (code, chinese) {
+        (0, true) => "已使用一次储备重置，正在刷新 Codex 额度。",
+        (0, false) => "One banked reset was used. Refreshing Codex quota.",
+        (1, true) => "此账号没有可用的储备重置。",
+        (1, false) => "This account has no banked resets available.",
+        (2, true) => "Codex 当前每周额度尚未耗尽。",
+        (2, false) => "The current Codex weekly quota is not exhausted.",
+        (3, true) => "无法通过 Codex CLI 查询储备重置。请在 Codex 的用量设置中查看。",
+        (3, false) => "Could not check banked resets through Codex CLI. Check Codex Usage settings.",
+        (_, true) => "本次兑换结果未知。请先在 Codex 用量设置中查看重置记录，再决定是否重试。",
+        (_, false) => "The reset result is unknown. Check Codex reset history before trying again.",
+    };
+    if code == 0 || code == 4 {
+        let sh = SendHwnd::from_hwnd(hwnd);
+        std::thread::spawn(move || do_poll(sh));
+    }
+    show_info_message(hwnd, "Codex", text);
+    if let Some(s) = lock_state().as_mut() {
+        s.reset_in_progress = false;
     }
 }
 
@@ -1593,6 +1780,7 @@ fn set_startup_enabled(enable: bool) {
 // Dimensions matching the C# version
 const SEGMENT_W: i32 = 10;
 const SEGMENT_H: i32 = 13;
+const STRETCHED_SEGMENT_H: i32 = 23;
 const SEGMENT_GAP: i32 = 1;
 const SEGMENT_COUNT: i32 = 10;
 const CORNER_RADIUS: i32 = 2;
@@ -1714,15 +1902,19 @@ fn claude_accent_color() -> Color {
 fn codex_accent_color(is_dark: bool, color: AccentColor) -> Color {
     match color {
         AccentColor::Orange => claude_accent_color(),
-        AccentColor::Blue => antigravity_accent_color(),
+        AccentColor::Blue => Color::from_hex("#4285F4"),
         AccentColor::Green => Color::from_hex("#34A853"),
         AccentColor::Theme if is_dark => Color::from_hex("#F5F5F5"),
         AccentColor::Theme => Color::from_hex("#1F1F1F"),
     }
 }
 
-fn antigravity_accent_color() -> Color {
-    Color::from_hex("#4285F4")
+fn antigravity_bar_color(color: AntigravityColor) -> Color {
+    match color {
+        AntigravityColor::Violet => Color::from_hex("#8B6BE8"),
+        AntigravityColor::Blue => Color::from_hex("#93A9D1"),
+        AntigravityColor::Rainbow => Color::from_hex("#4285F4"),
+    }
 }
 
 fn claude_usage_text_color(is_dark: bool) -> Color {
@@ -1736,7 +1928,8 @@ fn claude_usage_text_color(is_dark: bool) -> Color {
 fn codex_usage_text_color(is_dark: bool, color: AccentColor) -> Color {
     match color {
         AccentColor::Orange => claude_usage_text_color(is_dark),
-        AccentColor::Blue => antigravity_usage_text_color(is_dark),
+        AccentColor::Blue if is_dark => Color::from_hex("#8AB4F8"),
+        AccentColor::Blue => Color::from_hex("#1967D2"),
         AccentColor::Green if is_dark => Color::from_hex("#81C995"),
         AccentColor::Green => Color::from_hex("#188038"),
         AccentColor::Theme => codex_accent_color(is_dark, color),
@@ -1745,9 +1938,9 @@ fn codex_usage_text_color(is_dark: bool, color: AccentColor) -> Color {
 
 fn antigravity_usage_text_color(is_dark: bool) -> Color {
     if is_dark {
-        Color::from_hex("#8AB4F8")
+        Color::from_hex("#93A9D1")
     } else {
-        Color::from_hex("#1967D2")
+        Color::from_hex("#465A80")
     }
 }
 
@@ -1885,25 +2078,30 @@ pub fn run() {
                 language_override,
                 language,
                 display_mode: settings.display_mode,
+                stretch_single_row: settings.stretch_single_row,
                 accent_color: settings.accent_color,
+                antigravity_color: settings.antigravity_color,
+                reset_in_progress: false,
                 install_channel,
-                session_percent: 0.0,
+                session_percent: 100.0,
                 session_text: "--".to_string(),
-                weekly_percent: 0.0,
+                weekly_percent: 100.0,
                 weekly_text: "--".to_string(),
-                codex_session_percent: 0.0,
+                codex_session_percent: 100.0,
                 codex_session_text: "--".to_string(),
-                codex_weekly_percent: 0.0,
+                codex_weekly_percent: 100.0,
                 codex_weekly_text: "--".to_string(),
-                antigravity_session_percent: 0.0,
+                antigravity_session_percent: 100.0,
                 antigravity_session_text: "--".to_string(),
-                antigravity_weekly_percent: 0.0,
+                antigravity_weekly_percent: 100.0,
                 antigravity_weekly_text: "--".to_string(),
                 claude_code_available,
                 show_claude_code: settings.show_claude_code,
                 show_codex: settings.show_codex,
                 show_antigravity: settings.show_antigravity,
                 show_session_window: settings.show_session_window,
+                show_codex_session: settings.show_codex_session.unwrap_or(settings.show_session_window),
+                show_antigravity_session: settings.show_antigravity_session.unwrap_or(settings.show_session_window),
                 show_weekly_window: settings.show_weekly_window,
                 alert_threshold_percent: settings.alert_threshold_percent,
                 notified_quota_windows: settings.notified_quota_windows.into_iter().collect(),
@@ -2022,7 +2220,9 @@ fn render_layered() {
         embedded,
         language,
         display_mode,
+        stretch_single_row,
         accent_color,
+        antigravity_color,
         strings,
         session_pct,
         session_text,
@@ -2039,8 +2239,7 @@ fn render_layered() {
         show_claude_code,
         show_codex,
         show_antigravity,
-        show_session_window,
-        show_weekly_window,
+        usage_rows,
     ) = {
         let state = lock_state();
         match state.as_ref() {
@@ -2050,7 +2249,9 @@ fn render_layered() {
                 s.embedded,
                 s.language,
                 s.display_mode,
+                s.stretch_single_row,
                 s.accent_color,
+                s.antigravity_color,
                 s.language.strings(),
                 s.session_percent,
                 s.session_text.clone(),
@@ -2067,8 +2268,7 @@ fn render_layered() {
                 s.show_claude_code,
                 s.show_codex,
                 s.show_antigravity,
-                s.show_session_window,
-                s.show_weekly_window,
+                s.usage_rows(),
             ),
             None => return,
         }
@@ -2089,7 +2289,7 @@ fn render_layered() {
 
     let accent = claude_accent_color();
     let codex_accent = codex_accent_color(is_dark, accent_color);
-    let antigravity_accent = antigravity_accent_color();
+    let antigravity_accent = antigravity_bar_color(antigravity_color);
     let track = if is_dark {
         Color::from_hex("#444444")
     } else {
@@ -2150,6 +2350,7 @@ fn render_layered() {
             &track,
             language,
             display_mode,
+            stretch_single_row,
             accent_color,
             strings,
             session_pct,
@@ -2167,10 +2368,10 @@ fn render_layered() {
             show_claude_code,
             show_codex,
             show_antigravity,
-            show_session_window,
-            show_weekly_window,
+            usage_rows,
             &codex_accent,
             &antigravity_accent,
+            antigravity_color,
         );
 
         // Background pixels → alpha 1 (nearly invisible but still hittable for right-click).
@@ -2231,6 +2432,7 @@ fn paint_content(
     track: &Color,
     language: LanguageId,
     display_mode: DisplayMode,
+    stretch_single_row: bool,
     accent_color: AccentColor,
     strings: Strings,
     session_pct: f64,
@@ -2248,10 +2450,10 @@ fn paint_content(
     show_claude_code: bool,
     show_codex: bool,
     show_antigravity: bool,
-    show_session_window: bool,
-    show_weekly_window: bool,
+    usage_rows: [[bool; 3]; 2],
     codex_accent: &Color,
     antigravity_accent: &Color,
+    antigravity_color: AntigravityColor,
 ) {
     unsafe {
         let session_pct = usage_percent_for_display(session_pct);
@@ -2311,10 +2513,6 @@ fn paint_content(
         let _ = DeleteObject(right_brush);
 
         let content_x = sc(LEFT_DIVIDER_W) + sc(DIVIDER_RIGHT_MARGIN);
-        let row2_y = height - sc(5) - sc(SEGMENT_H);
-        let row1_y = row2_y - sc(10) - sc(SEGMENT_H);
-        let single_row_y = (height - sc(SEGMENT_H)) / 2;
-
         let _ = SetBkMode(hdc, TRANSPARENT);
         let _ = SetTextColor(hdc, COLORREF(text_color.to_colorref()));
 
@@ -2337,67 +2535,79 @@ fn paint_content(
         );
         let old_font = SelectObject(hdc, font);
 
-        if show_session_window {
-            draw_row(
-                hdc,
-                content_x,
-                if show_weekly_window {
-                    row1_y
-                } else {
-                    single_row_y
-                },
-                is_dark,
-                text_color,
-                strings.session_window,
-                session_pct,
-                session_text,
-                codex_session_pct,
-                codex_session_text,
-                antigravity_session_pct,
-                antigravity_session_text,
-                show_claude_code,
-                show_codex,
-                show_antigravity,
-                accent,
-                codex_accent,
-                antigravity_accent,
-                track,
-                label_width,
-                text_width,
-                display_mode.segmented(),
-                accent_color,
-            );
+        let services = [
+            (show_claude_code, [(session_pct, session_text), (weekly_pct, weekly_text)],
+                *accent, claude_usage_text_color(is_dark), false),
+            (show_codex, [(codex_session_pct, codex_session_text), (codex_weekly_pct, codex_weekly_text)],
+                *codex_accent, codex_usage_text_color(is_dark, accent_color), false),
+            (show_antigravity, [(antigravity_session_pct, antigravity_session_text),
+                (antigravity_weekly_pct, antigravity_weekly_text)], *antigravity_accent,
+                match antigravity_color {
+                    AntigravityColor::Violet if is_dark => Color::from_hex("#B8A5FF"),
+                    AntigravityColor::Violet => Color::from_hex("#5938A0"),
+                    AntigravityColor::Blue => antigravity_usage_text_color(is_dark),
+                    AntigravityColor::Rainbow => *text_color,
+                }, antigravity_color == AntigravityColor::Rainbow),
+        ];
+        let active_models = active_model_count(show_claude_code, show_codex, show_antigravity);
+        let visible_periods: [[bool; 2]; 3] =
+            std::array::from_fn(|i| [usage_rows[0][i], usage_rows[1][i]]);
+        let shared_periods = shared_period_labels(services.map(|service| service.0), visible_periods);
+        let labels = [strings.session_window, strings.weekly_window];
+        if let Some(periods) = shared_periods {
+            for row in 0..2 {
+                if periods[row] {
+                    let (y, bar_height) = quota_row_rect(height, periods, row, stretch_single_row);
+                    draw_quota_period(hdc, content_x, y, sc(label_width), bar_height, labels[row], text_color);
+                }
+            }
         }
-        if show_weekly_window {
-            draw_row(
-                hdc,
-                content_x,
-                if show_session_window {
-                    row2_y
-                } else {
-                    single_row_y
-                },
-                is_dark,
-                text_color,
-                strings.weekly_window,
-                weekly_pct,
-                weekly_text,
-                codex_weekly_pct,
-                codex_weekly_text,
-                antigravity_weekly_pct,
-                antigravity_weekly_text,
-                show_claude_code,
-                show_codex,
-                show_antigravity,
-                accent,
-                codex_accent,
-                antigravity_accent,
-                track,
-                label_width,
-                text_width,
-                display_mode.segmented(),
-                accent_color,
-            );
+        let segment_count = row_bar_segment_count(active_models);
+        let gap = sc(MODEL_RIGHT_MARGIN);
+        let shared_label_width = shared_periods.map_or(0, |_| sc(label_width) + sc(LABEL_RIGHT_MARGIN));
+        let local_label_width = if shared_periods.is_none() {
+            sc(if language == LanguageId::Korean { 29 } else { label_width }) + sc(3)
+        } else {
+            0
+        };
+        let bar_width = (sc(SEGMENT_W) + sc(SEGMENT_GAP)) * segment_count - sc(SEGMENT_GAP);
+        let available = width - sc(RIGHT_MARGIN) - content_x - shared_label_width
+            - gap * (active_models - 1);
+        let mut model_x = content_x + shared_label_width;
+        let mut columns_left = active_models;
+        let mut pixels_left = available;
+        for (i, (enabled, quotas, accent, value_color, rainbow)) in services.into_iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            let column_width = pixels_left / columns_left;
+            let value_width = if shared_periods.is_some() {
+                sc(text_width)
+            } else {
+                (column_width - local_label_width - bar_width - sc(BAR_RIGHT_MARGIN)).max(0)
+            };
+            let value_color = match i {
+                0 if active_models == 1 => *text_color,
+                1 if active_models == 1 && accent_color == AccentColor::Theme => *text_color,
+                2 if active_models == 1 && antigravity_color == AntigravityColor::Blue => *text_color,
+                _ => value_color,
+            };
+            for (row, (percent, text)) in quotas.into_iter().enumerate() {
+                if !visible_periods[i][row] {
+                    continue;
+                }
+                let (y, bar_height) = quota_row_rect(height, visible_periods[i], row, stretch_single_row);
+                if local_label_width > 0 {
+                    draw_quota_period(hdc, model_x, y, local_label_width - sc(3),
+                        bar_height, labels[row], text_color);
+                }
+                draw_usage_bar(hdc, model_x + local_label_width, y, bar_height, segment_count,
+                    percent, text, &accent, track, &value_color, value_width,
+                    display_mode.segmented(), rainbow);
+            }
+            model_x += column_width + gap;
+            pixels_left -= column_width;
+            columns_left -= 1;
         }
 
         SelectObject(hdc, old_font);
@@ -2456,27 +2666,6 @@ fn do_poll(send_hwnd: SendHwnd) {
             let mut state = lock_state();
             let mut quota_alerts = Vec::new();
             if let Some(s) = state.as_mut() {
-                if let Some(claude_code) = data.claude_code.as_ref() {
-                    s.session_percent = claude_code.session.percentage;
-                    s.weekly_percent = claude_code.weekly.percentage;
-                } else if s.show_claude_code {
-                    s.session_percent = 0.0;
-                    s.weekly_percent = 0.0;
-                }
-                if let Some(codex) = data.codex.as_ref() {
-                    s.codex_session_percent = codex.session.percentage;
-                    s.codex_weekly_percent = codex.weekly.percentage;
-                } else if s.show_codex {
-                    s.codex_session_percent = 0.0;
-                    s.codex_weekly_percent = 0.0;
-                }
-                if let Some(antigravity) = data.antigravity.as_ref() {
-                    s.antigravity_session_percent = antigravity.session.percentage;
-                    s.antigravity_weekly_percent = antigravity.weekly.percentage;
-                } else if s.show_antigravity {
-                    s.antigravity_session_percent = 0.0;
-                    s.antigravity_weekly_percent = 0.0;
-                }
                 // Stop fast-poll if reset data is now fresh
                 if !poller::app_is_past_reset(&data) {
                     unsafe {
@@ -2521,14 +2710,6 @@ fn do_poll(send_hwnd: SendHwnd) {
         }
         Err(e) => {
             let auth_watch = match e {
-                poller::PollError::AuthRequired | poller::PollError::TokenExpired
-                    if show_antigravity && !show_claude_code && !show_codex =>
-                {
-                    Some((
-                        poller::CredentialWatchMode::Antigravity,
-                        poller::credential_watch_snapshot(poller::CredentialWatchMode::Antigravity),
-                    ))
-                }
                 poller::PollError::AuthRequired | poller::PollError::TokenExpired => Some((
                     poller::CredentialWatchMode::ActiveSource,
                     poller::credential_watch_snapshot(poller::CredentialWatchMode::ActiveSource),
@@ -2548,6 +2729,12 @@ fn do_poll(send_hwnd: SendHwnd) {
                 let mut should_notify = false;
                 if let Some(s) = state.as_mut() {
                     s.last_poll_ok = false;
+                    s.session_percent = 100.0;
+                    s.weekly_percent = 100.0;
+                    s.codex_session_percent = 100.0;
+                    s.codex_weekly_percent = 100.0;
+                    s.antigravity_session_percent = 100.0;
+                    s.antigravity_weekly_percent = 100.0;
                     match auth_watch {
                         Some((watch_mode, watch_snapshot)) => {
                             // Only show the balloon on the first failure so it doesn't spam.
@@ -2692,6 +2879,10 @@ fn schedule_countdown_timer() {
         data.antigravity
             .as_ref()
             .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
+        data.antigravity.as_ref().and_then(|usage| usage.session.valid_until)
+            .and_then(|until| until.duration_since(SystemTime::now()).ok()),
+        data.antigravity.as_ref().and_then(|usage| usage.weekly.valid_until)
+            .and_then(|until| until.duration_since(SystemTime::now()).ok()),
     ];
     let min_delay = delays.into_iter().flatten().min();
 
@@ -2931,6 +3122,10 @@ unsafe extern "system" fn wnd_proc(
             recover_taskbar_attachment();
             LRESULT(0)
         }
+        WM_APP_BANKED_RESET_COMPLETE => {
+            finish_banked_reset(hwnd, wparam.0);
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED_MSG | WM_DPICHANGED_AFTERPARENT | WM_SETTINGCHANGE => {
             if msg == WM_DPICHANGED_MSG {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
@@ -2991,6 +3186,9 @@ unsafe extern "system" fn wnd_proc(
                     update_display();
                     render_layered();
                     schedule_countdown_timer();
+                    if lock_state().as_ref().is_some_and(|s| s.show_antigravity) {
+                        sync_tray_icons(hwnd);
+                    }
                 }
                 TIMER_RESET_POLL => {
                     let should_poll = {
@@ -3303,23 +3501,22 @@ unsafe extern "system" fn wnd_proc(
                     // Reset the poll timer with the new interval
                     SetTimer(hwnd, TIMER_POLL, new_interval, None);
                 }
-                IDM_SHOW_SESSION_WINDOW | IDM_SHOW_WEEKLY_WINDOW => {
-                    {
-                        let mut state = lock_state();
-                        if let Some(s) = state.as_mut() {
-                            match id {
-                                IDM_SHOW_SESSION_WINDOW
-                                    if s.show_weekly_window || !s.show_session_window =>
-                                {
-                                    s.show_session_window = !s.show_session_window;
-                                }
-                                IDM_SHOW_WEEKLY_WINDOW
-                                    if s.show_session_window || !s.show_weekly_window =>
-                                {
-                                    s.show_weekly_window = !s.show_weekly_window;
-                                }
-                                _ => {}
-                            }
+                IDM_SHOW_SESSION_WINDOW | IDM_SHOW_CODEX_SESSION | IDM_SHOW_ANTIGRAVITY_SESSION
+                | IDM_SHOW_WEEKLY_WINDOW => {
+                    if let Some(s) = lock_state().as_mut() {
+                        let previous = s.short_preferences();
+                        let previous_weekly = s.show_weekly_window;
+                        match id {
+                            IDM_SHOW_SESSION_WINDOW => s.show_session_window = !s.show_session_window,
+                            IDM_SHOW_CODEX_SESSION => s.show_codex_session = !s.show_codex_session,
+                            IDM_SHOW_ANTIGRAVITY_SESSION => s.show_antigravity_session = !s.show_antigravity_session,
+                            _ => s.show_weekly_window = !s.show_weekly_window,
+                        }
+                        if !s.show_weekly_window && !short_rows(
+                            s.enabled_services(), s.short_preferences(), [true; 3]
+                        ).into_iter().any(|enabled| enabled) {
+                            [s.show_session_window, s.show_codex_session, s.show_antigravity_session] = previous;
+                            s.show_weekly_window = previous_weekly;
                         }
                     }
                     save_state_settings();
@@ -3345,6 +3542,13 @@ unsafe extern "system" fn wnd_proc(
                     render_layered();
                     sync_tray_icons(hwnd);
                 }
+                IDM_SINGLE_ROW_NORMAL | IDM_SINGLE_ROW_STRETCH => {
+                    if let Some(state) = lock_state().as_mut() {
+                        state.stretch_single_row = id == IDM_SINGLE_ROW_STRETCH;
+                    }
+                    save_state_settings();
+                    render_layered();
+                }
                 IDM_COLOR_THEME | IDM_COLOR_ORANGE | IDM_COLOR_BLUE | IDM_COLOR_GREEN => {
                     {
                         let mut state = lock_state();
@@ -3353,6 +3557,16 @@ unsafe extern "system" fn wnd_proc(
                                 .into_iter()
                                 .find(|color| color.menu_id() == id)
                                 .unwrap_or_default();
+                        }
+                    }
+                    save_state_settings();
+                    render_layered();
+                }
+                IDM_BANKED_RESET => begin_banked_reset(hwnd),
+                id if AntigravityColor::OPTIONS.iter().any(|entry| entry.1 == id) => {
+                    if let Some(s) = lock_state().as_mut() {
+                        if let Some(&(color, ..)) = AntigravityColor::OPTIONS.iter().find(|entry| entry.1 == id) {
+                            s.antigravity_color = color;
                         }
                     }
                     save_state_settings();
@@ -3412,6 +3626,7 @@ unsafe extern "system" fn wnd_proc(
                                 }
                                 _ => {}
                             }
+                            s.keep_one_period();
                             s.session_text = "...".to_string();
                             s.weekly_text = "...".to_string();
                             s.codex_session_text = "...".to_string();
@@ -3527,10 +3742,13 @@ fn show_context_menu(hwnd: HWND) {
             claude_code_available,
             show_codex,
             show_antigravity,
-            show_session_window,
+            short_preferences,
+            antigravity_color,
+            can_redeem,
             show_weekly_window,
             alert_threshold_percent,
             display_mode,
+            stretch_single_row,
             accent_color,
             taskbar_hwnd,
         ) = {
@@ -3548,10 +3766,13 @@ fn show_context_menu(hwnd: HWND) {
                     s.claude_code_available,
                     s.show_codex,
                     s.show_antigravity,
-                    s.show_session_window,
+                    s.short_preferences(),
+                    s.antigravity_color,
+                    s.can_redeem_codex_reset(),
                     s.show_weekly_window,
                     s.alert_threshold_percent,
                     s.display_mode,
+                    s.stretch_single_row,
                     s.accent_color,
                     s.taskbar_hwnd,
                 ),
@@ -3567,10 +3788,13 @@ fn show_context_menu(hwnd: HWND) {
                     false,
                     false,
                     false,
-                    true,
+                    [true; 3],
+                    AntigravityColor::default(),
+                    false,
                     true,
                     0,
                     DisplayMode::default(),
+                    false,
                     AccentColor::default(),
                     None,
                 ),
@@ -3702,6 +3926,20 @@ fn show_context_menu(hwnd: HWND) {
                 PCWSTR::from_raw(label.as_ptr()),
             );
         }
+        let chinese = language == LanguageId::SimplifiedChinese;
+        let row_height_menu = CreatePopupMenu().unwrap();
+        for (id, selected, zh, en) in [
+            (IDM_SINGLE_ROW_NORMAL, !stretch_single_row, "原始高度", "Original height"),
+            (IDM_SINGLE_ROW_STRETCH, stretch_single_row, "拉伸", "Stretch"),
+        ] {
+            let label = native_interop::wide_str(if chinese { zh } else { en });
+            let flags = if selected { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
+            let _ = AppendMenuW(row_height_menu, flags, id as usize, PCWSTR::from_raw(label.as_ptr()));
+        }
+        let row_height_label = native_interop::wide_str(if chinese { "单行条高" } else { "Single-row bar height" });
+        let _ = AppendMenuW(display_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(display_menu, MF_POPUP, row_height_menu.0 as usize,
+            PCWSTR::from_raw(row_height_label.as_ptr()));
         let display_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
             "显示模式"
         } else {
@@ -3715,18 +3953,29 @@ fn show_context_menu(hwnd: HWND) {
         );
 
         let color_menu = CreatePopupMenu().unwrap();
+        let codex_colors = CreatePopupMenu().unwrap();
+        let antigravity_colors = CreatePopupMenu().unwrap();
         for color in AccentColor::ALL {
             let label = native_interop::wide_str(
                 color.label(language == LanguageId::SimplifiedChinese),
             );
             let flags = if accent_color == color { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
             let _ = AppendMenuW(
-                color_menu,
+                codex_colors,
                 flags,
                 color.menu_id() as usize,
                 PCWSTR::from_raw(label.as_ptr()),
             );
         }
+        for (color, id, zh, en) in AntigravityColor::OPTIONS {
+            let label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese { zh } else { en });
+            let flags = if antigravity_color == color { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
+            let _ = AppendMenuW(antigravity_colors, flags, id as usize, PCWSTR::from_raw(label.as_ptr()));
+        }
+        let codex_label = native_interop::wide_str(strings.codex_model);
+        let ag_label = native_interop::wide_str(strings.antigravity_model);
+        let _ = AppendMenuW(color_menu, MF_POPUP, codex_colors.0 as usize, PCWSTR::from_raw(codex_label.as_ptr()));
+        let _ = AppendMenuW(color_menu, MF_POPUP, antigravity_colors.0 as usize, PCWSTR::from_raw(ag_label.as_ptr()));
         let color_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
             "颜色"
         } else {
@@ -3747,15 +3996,20 @@ fn show_context_menu(hwnd: HWND) {
             } else {
                 "5-hour quota"
             });
-        let session_flags = if show_session_window {
-            MF_CHECKED
-        } else {
-            MENU_ITEM_FLAGS(0)
-        };
+        let session_menu = CreatePopupMenu().unwrap();
+        for ((id, name), checked) in [
+            (IDM_SHOW_CODEX_SESSION, strings.codex_model),
+            (IDM_SHOW_ANTIGRAVITY_SESSION, strings.antigravity_model),
+            (IDM_SHOW_SESSION_WINDOW, strings.claude_code_model),
+        ].into_iter().zip([short_preferences[1], short_preferences[2], short_preferences[0]]) {
+            let label = native_interop::wide_str(name);
+            let flags = if checked { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
+            let _ = AppendMenuW(session_menu, flags, id as usize, PCWSTR::from_raw(label.as_ptr()));
+        }
         let _ = AppendMenuW(
             usage_menu,
-            session_flags,
-            IDM_SHOW_SESSION_WINDOW as usize,
+            MF_POPUP,
+            session_menu.0 as usize,
             PCWSTR::from_raw(session_label.as_ptr()),
         );
         let weekly_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
@@ -3774,6 +4028,15 @@ fn show_context_menu(hwnd: HWND) {
             IDM_SHOW_WEEKLY_WINDOW as usize,
             PCWSTR::from_raw(weekly_label.as_ptr()),
         );
+        if can_redeem {
+            let label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
+                "使用一次 Codex 储备重置…"
+            } else {
+                "Use one Codex banked reset…"
+            });
+            let _ = AppendMenuW(usage_menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(usage_menu, MENU_ITEM_FLAGS(0), IDM_BANKED_RESET as usize, PCWSTR::from_raw(label.as_ptr()));
+        }
         let usage_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
             "显示额度"
         } else {
@@ -3991,7 +4254,9 @@ fn paint(hdc: HDC, hwnd: HWND) {
         is_dark,
         language,
         display_mode,
+        stretch_single_row,
         accent_color,
+        antigravity_color,
         strings,
         session_pct,
         session_text,
@@ -4008,8 +4273,7 @@ fn paint(hdc: HDC, hwnd: HWND) {
         show_claude_code,
         show_codex,
         show_antigravity,
-        show_session_window,
-        show_weekly_window,
+        usage_rows,
     ) = {
         let state = lock_state();
         match state.as_ref() {
@@ -4017,7 +4281,9 @@ fn paint(hdc: HDC, hwnd: HWND) {
                 s.is_dark,
                 s.language,
                 s.display_mode,
+                s.stretch_single_row,
                 s.accent_color,
+                s.antigravity_color,
                 s.language.strings(),
                 s.session_percent,
                 s.session_text.clone(),
@@ -4034,8 +4300,7 @@ fn paint(hdc: HDC, hwnd: HWND) {
                 s.show_claude_code,
                 s.show_codex,
                 s.show_antigravity,
-                s.show_session_window,
-                s.show_weekly_window,
+                s.usage_rows(),
             ),
             None => return,
         }
@@ -4043,7 +4308,7 @@ fn paint(hdc: HDC, hwnd: HWND) {
 
     let accent = claude_accent_color();
     let codex_accent = codex_accent_color(is_dark, accent_color);
-    let antigravity_accent = antigravity_accent_color();
+    let antigravity_accent = antigravity_bar_color(antigravity_color);
     let track = if is_dark {
         Color::from_hex("#444444")
     } else {
@@ -4085,6 +4350,7 @@ fn paint(hdc: HDC, hwnd: HWND) {
             &track,
             language,
             display_mode,
+            stretch_single_row,
             accent_color,
             strings,
             session_pct,
@@ -4102,10 +4368,10 @@ fn paint(hdc: HDC, hwnd: HWND) {
             show_claude_code,
             show_codex,
             show_antigravity,
-            show_session_window,
-            show_weekly_window,
+            usage_rows,
             &codex_accent,
             &antigravity_accent,
+            antigravity_color,
         );
 
         let _ = BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
@@ -4116,128 +4382,67 @@ fn paint(hdc: HDC, hwnd: HWND) {
     }
 }
 
-fn draw_row(
-    hdc: HDC,
-    x: i32,
-    y: i32,
-    is_dark: bool,
-    text_color: &Color,
-    label: &str,
-    claude_percent: f64,
-    claude_text: &str,
-    codex_percent: f64,
-    codex_text: &str,
-    antigravity_percent: f64,
-    antigravity_text: &str,
-    show_claude_code: bool,
-    show_codex: bool,
-    show_antigravity: bool,
-    claude_accent: &Color,
-    codex_accent: &Color,
-    antigravity_accent: &Color,
-    track: &Color,
-    label_width: i32,
-    text_width: i32,
-    segmented: bool,
-    accent_color: AccentColor,
-) {
-    let seg_h = sc(SEGMENT_H);
-    let active_models = active_model_count(show_claude_code, show_codex, show_antigravity);
-    let segment_count = row_bar_segment_count(active_models);
-    let use_model_text_colors = active_models > 1;
-    let claude_value_color = if use_model_text_colors {
-        claude_usage_text_color(is_dark)
-    } else {
-        *text_color
-    };
-    let codex_value_color = if use_model_text_colors || accent_color != AccentColor::Theme {
-        codex_usage_text_color(is_dark, accent_color)
-    } else {
-        *text_color
-    };
-    let antigravity_value_color = if use_model_text_colors {
-        antigravity_usage_text_color(is_dark)
-    } else {
-        *text_color
-    };
+/// A common gutter works when each visible service has the same periods.
+fn shared_period_labels(enabled: [bool; 3], periods: [[bool; 2]; 3]) -> Option<[bool; 2]> {
+    let mut visible = periods.into_iter().zip(enabled)
+        .filter_map(|(periods, enabled)| (enabled && periods != [false; 2]).then_some(periods));
+    let first = visible.next()?;
+    visible.all(|periods| periods == first).then_some(first)
+}
 
-    unsafe {
-        let _ = SetTextColor(hdc, COLORREF(text_color.to_colorref()));
-        let mut label_wide: Vec<u16> = label.encode_utf16().collect();
-        let mut label_rect = RECT {
-            left: x,
-            top: y,
-            right: x + sc(label_width),
-            bottom: y + seg_h,
-        };
-        let _ = DrawTextW(
-            hdc,
-            &mut label_wide,
-            &mut label_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-
-        let mut model_x = x + sc(label_width) + sc(LABEL_RIGHT_MARGIN);
-        if show_claude_code {
-            draw_usage_bar(
-                hdc,
-                model_x,
-                y,
-                segment_count,
-                claude_percent,
-                claude_text,
-                claude_accent,
-                track,
-                &claude_value_color,
-                text_width,
-                segmented,
-            );
-            model_x += model_usage_width(segment_count, text_width) + sc(MODEL_RIGHT_MARGIN);
-        }
-        if show_codex {
-            draw_usage_bar(
-                hdc,
-                model_x,
-                y,
-                segment_count,
-                codex_percent,
-                codex_text,
-                codex_accent,
-                track,
-                &codex_value_color,
-                text_width,
-                segmented,
-            );
-            model_x += model_usage_width(segment_count, text_width) + sc(MODEL_RIGHT_MARGIN);
-        }
-        if show_antigravity {
-            draw_usage_bar(
-                hdc,
-                model_x,
-                y,
-                segment_count,
-                antigravity_percent,
-                antigravity_text,
-                antigravity_accent,
-                track,
-                &antigravity_value_color,
-                text_width,
-                segmented,
-            );
-        }
+fn quota_row_rect(height: i32, periods: [bool; 2], row: usize, stretch: bool) -> (i32, i32) {
+    let regular_height = sc(SEGMENT_H);
+    if periods == [true; 2] {
+        let weekly_y = height - sc(5) - regular_height;
+        let y = if row == 0 { weekly_y - sc(10) - regular_height } else { weekly_y };
+        (y, regular_height)
+    } else {
+        let bar_height = if stretch { sc(STRETCHED_SEGMENT_H) } else { regular_height };
+        ((height - bar_height) / 2, bar_height)
     }
 }
 
-fn model_usage_width(segment_count: i32, text_width: i32) -> i32 {
-    (sc(SEGMENT_W) + sc(SEGMENT_GAP)) * segment_count - sc(SEGMENT_GAP)
-        + sc(BAR_RIGHT_MARGIN)
-        + sc(text_width)
+fn draw_quota_period(hdc: HDC, x: i32, y: i32, width: i32, height: i32, label: &str, color: &Color) {
+    let mut text: Vec<u16> = label.encode_utf16().collect();
+    let mut rect = RECT { left: x, top: y, right: x + width, bottom: y + height };
+    unsafe {
+        let _ = SetTextColor(hdc, COLORREF(color.to_colorref()));
+        let _ = DrawTextW(hdc, &mut text, &mut rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+fn paint_rainbow_fill(hdc: HDC, bounds: RECT, width: i32, radius: i32, bar_x: i32, bar_width: i32) {
+    if width <= 0 {
+        return;
+    }
+    const COLORS: [[i32; 3]; 4] = [[234, 67, 53], [251, 188, 5], [52, 168, 83], [66, 133, 244]];
+    unsafe {
+        let region = CreateRoundRectRgn(
+            bounds.left, bounds.top, bounds.right + 1, bounds.bottom + 1, radius * 2, radius * 2,
+        );
+        let _ = SelectClipRgn(hdc, region);
+        for x in bounds.left..bounds.left + width {
+            let pos = (x - bar_x) as f64 * 3.0 / (bar_width - 1).max(1) as f64;
+            let i = (pos as usize).min(2);
+            let mix = |channel: usize| {
+                let a = COLORS[i][channel];
+                let b = COLORS[i + 1][channel];
+                (a as f64 + (b - a) as f64 * (pos - i as f64)).round() as u32
+            };
+            let brush = CreateSolidBrush(COLORREF(mix(0) | mix(1) << 8 | mix(2) << 16));
+            FillRect(hdc, &RECT { left: x, right: x + 1, ..bounds }, brush);
+            let _ = DeleteObject(brush);
+        }
+        let _ = SelectClipRgn(hdc, HRGN::default());
+        let _ = DeleteObject(region);
+    }
 }
 
 fn draw_usage_bar(
     hdc: HDC,
     bar_x: i32,
     y: i32,
+    bar_height: i32,
     segment_count: i32,
     percent: f64,
     text: &str,
@@ -4246,15 +4451,16 @@ fn draw_usage_bar(
     text_color: &Color,
     text_width: i32,
     segmented: bool,
+    rainbow: bool,
 ) {
     let seg_w = sc(SEGMENT_W);
-    let seg_h = sc(SEGMENT_H);
     let seg_gap = sc(SEGMENT_GAP);
     let corner_r = sc(CORNER_RADIUS);
 
     unsafe {
         let percent_clamped = percent.clamp(0.0, 100.0);
         let segment_percent = 100.0 / segment_count as f64;
+        let bar_width = segment_count * (seg_w + seg_gap) - seg_gap;
 
         if segmented {
             for i in 0..segment_count {
@@ -4266,10 +4472,15 @@ fn draw_usage_bar(
                     left: seg_x,
                     top: y,
                     right: seg_x + seg_w,
-                    bottom: y + seg_h,
+                    bottom: y + bar_height,
                 };
 
-                if percent_clamped >= seg_end {
+                if rainbow {
+                    draw_rounded_rect(hdc, &seg_rect, track, corner_r);
+                    let fraction = ((percent_clamped - seg_start) / segment_percent).clamp(0.0, 1.0);
+                    let fill = if percent_clamped >= seg_end { seg_w } else { (seg_w as f64 * fraction) as i32 };
+                    paint_rainbow_fill(hdc, seg_rect, fill, corner_r, bar_x, bar_width);
+                } else if percent_clamped >= seg_end {
                     draw_rounded_rect(hdc, &seg_rect, accent, corner_r);
                 } else if percent_clamped <= seg_start {
                     draw_rounded_rect(hdc, &seg_rect, track, corner_r);
@@ -4282,7 +4493,7 @@ fn draw_usage_bar(
                             left: seg_x,
                             top: y,
                             right: seg_x + fill_width,
-                            bottom: y + seg_h,
+                            bottom: y + bar_height,
                         };
                         let rgn = CreateRoundRectRgn(
                             seg_rect.left,
@@ -4306,11 +4517,13 @@ fn draw_usage_bar(
                 left: bar_x,
                 top: y,
                 right: bar_x + segment_count * (seg_w + seg_gap) - seg_gap,
-                bottom: y + seg_h,
+                bottom: y + bar_height,
             };
-            draw_rounded_rect(hdc, &bar_rect, track, seg_h / 2);
+            draw_rounded_rect(hdc, &bar_rect, track, bar_height / 2);
             let fill_width = ((bar_rect.right - bar_x) as f64 * percent_clamped / 100.0).round() as i32;
-            if fill_width > 0 {
+            if rainbow {
+                paint_rainbow_fill(hdc, bar_rect, fill_width, bar_height / 2, bar_x, bar_width);
+            } else if fill_width > 0 {
                 let fill_rect = RECT {
                     right: bar_x + fill_width,
                     ..bar_rect
@@ -4320,8 +4533,8 @@ fn draw_usage_bar(
                     bar_rect.top,
                     bar_rect.right + 1,
                     bar_rect.bottom + 1,
-                    seg_h,
-                    seg_h,
+                    bar_height,
+                    bar_height,
                 );
                 let _ = SelectClipRgn(hdc, rgn);
                 let brush = CreateSolidBrush(COLORREF(accent.to_colorref()));
@@ -4338,7 +4551,7 @@ fn draw_usage_bar(
             left: text_x,
             top: y,
             right: text_x + sc(text_width),
-            bottom: y + seg_h,
+            bottom: y + bar_height,
         };
         let _ = SetTextColor(hdc, COLORREF(text_color.to_colorref()));
         let _ = DrawTextW(
@@ -4370,6 +4583,75 @@ fn draw_rounded_rect(hdc: HDC, rect: &RECT, color: &Color, radius: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_periods_use_local_labels_and_single_rows_stay_centered() {
+        let week_only = [false, true];
+        let short_only = [true, false];
+        let both = [true; 2];
+        let hidden = [false; 2];
+        let enabled = [true, true, false];
+        assert_eq!(shared_period_labels(enabled, [week_only, both, hidden]), None);
+        assert_eq!(shared_period_labels(enabled, [short_only, week_only, hidden]), None);
+        assert_eq!(shared_period_labels(enabled, [week_only; 3]), Some(week_only));
+        assert_eq!(shared_period_labels(enabled, [both; 3]), Some(both));
+
+        let height = sc(WIDGET_HEIGHT);
+        for (periods, row) in [(week_only, 1), (short_only, 0)] {
+            let original = quota_row_rect(height, periods, row, false);
+            let stretched = quota_row_rect(height, periods, row, true);
+            assert_eq!(original.1, sc(SEGMENT_H));
+            assert_eq!(stretched.1, sc(STRETCHED_SEGMENT_H));
+            assert!(stretched.1 > original.1);
+            for (top, bar_height) in [original, stretched] {
+                assert!((2 * top + bar_height - height).abs() <= 1);
+            }
+        }
+        assert_eq!(quota_row_rect(height, both, 0, true), quota_row_rect(height, both, 0, false));
+        assert_eq!(quota_row_rect(height, both, 1, true), quota_row_rect(height, both, 1, false));
+    }
+
+    #[test]
+    fn antigravity_blue_is_independent_from_codex_blue() {
+        assert_eq!(antigravity_bar_color(AntigravityColor::Blue).to_colorref(),
+            Color::from_hex("#93A9D1").to_colorref());
+        for (dark, text) in [(true, "#8AB4F8"), (false, "#1967D2")] {
+            assert_eq!(codex_accent_color(dark, AccentColor::Blue).to_colorref(),
+                Color::from_hex("#4285F4").to_colorref());
+            assert_eq!(codex_usage_text_color(dark, AccentColor::Blue).to_colorref(),
+                Color::from_hex(text).to_colorref());
+        }
+    }
+
+    #[test]
+    fn service_short_windows_follow_independent_preferences_and_availability() {
+        let enabled = [false, true, true];
+        for codex in [false, true] {
+            for antigravity in [false, true] {
+                let preferred = [false, codex, antigravity];
+                assert_eq!(short_rows(enabled, preferred, [true; 3]), preferred);
+                assert_eq!(short_rows(enabled, preferred, [true, false, true]), [false, false, antigravity]);
+                assert_eq!(short_rows(enabled, preferred, [true, true, false]), [false, codex, false]);
+            }
+        }
+        let settings = normalize_settings(SettingsFile {
+            show_session_window: false,
+            ..SettingsFile::default()
+        });
+        assert_eq!(settings.show_codex_session, Some(false));
+        assert_eq!(settings.show_antigravity_session, Some(false));
+        let changed = SettingsFile {
+            show_antigravity_session: Some(true),
+            antigravity_color: AntigravityColor::Rainbow,
+            ..settings
+        };
+        let reloaded = normalize_settings(serde_json::from_str(
+            &serde_json::to_string(&changed).unwrap()
+        ).unwrap());
+        assert_eq!(reloaded.show_codex_session, Some(false));
+        assert_eq!(reloaded.show_antigravity_session, Some(true));
+        assert_eq!(reloaded.antigravity_color, AntigravityColor::Rainbow);
+    }
 
     #[test]
     fn taskbar_recovery_detects_parent_drift_and_preserves_a_temporary_fallback() {
@@ -4580,7 +4862,7 @@ mod tests {
             ..SettingsFile::default()
         });
 
-        assert!(settings.show_session_window);
+        assert_eq!(settings.show_codex_session, Some(true));
         assert!(!settings.show_weekly_window);
         assert_eq!(settings.alert_threshold_percent, 0);
         assert_eq!(settings.notified_quota_windows.len(), 1);
@@ -4624,6 +4906,7 @@ mod tests {
         let first = crate::models::UsageSection {
             percentage: 85.0,
             resets_at: Some(first_reset),
+            ..crate::models::UsageSection::new(0.0, None)
         };
 
         append_quota_alert(
@@ -4656,6 +4939,7 @@ mod tests {
         let next = crate::models::UsageSection {
             percentage: 90.0,
             resets_at: Some(first_reset + Duration::from_secs(18_000)),
+            ..crate::models::UsageSection::new(0.0, None)
         };
         append_quota_alert(
             &mut alerts,

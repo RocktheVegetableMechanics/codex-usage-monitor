@@ -18,14 +18,15 @@ This fork is based on [upstream-ray/codex-usage-monitor](https://github.com/upst
 - Default, orange, blue, and green colors for Codex.
 - A taskbar display selector that remembers your chosen monitor and restores placement after taskbar changes, with support for different scaling settings across monitors.
 - Simplified Chinese and the upstream language options.
-- Optional Claude Code and Google Antigravity monitoring, low-quota alerts, and separate controls for each quota row.
+- Optional Claude Code and Google Antigravity monitoring, low-quota alerts, and separate 5-hour display switches.
 - Windows system proxy support for usage requests when no proxy environment variable is set.
 
 ## Requirements
 
 - Windows 10 or Windows 11.
 - Codex CLI or the Codex app installed and signed in.
-- To monitor Claude Code or Antigravity, install and sign in to that service too. Claude Code credentials in WSL are also supported.
+- To monitor Claude Code, sign in to its CLI. Credentials in WSL are also supported.
+- Antigravity monitoring reads the local quota snapshot written by the AGY-Gemini-Pet exporter. Keep Antigravity running with the exporter installed. The desktop pet itself can be closed.
 
 ## Download and install
 
@@ -47,11 +48,11 @@ Right-click the widget or its tray icon to open the menu.
 
 | Option | What it changes |
 | --- | --- |
-| Display mode | Bar style and countdown or reset time |
-| Color | The Codex bar and text color |
+| Display mode | Bar style, countdown or reset time, and single-row bar height |
+| Color | Separate palettes for Codex and Antigravity |
 | Taskbar display | The monitor whose taskbar hosts the widget |
 | Language | The interface language, including Simplified Chinese |
-| Usage display | Show the 5-hour row, weekly row, or both |
+| Usage display | Choose which services show 5-hour quota, and turn the weekly row on or off |
 | Monitored services | Enable Codex, Claude Code, or Antigravity |
 
 Drag the widget to adjust its position or move it to another taskbar. To select a secondary display, Windows must be set to show a taskbar on that display.
@@ -60,7 +61,11 @@ Left-click the tray icon to show or hide the widget. Refresh frequency, quota al
 
 Settings are saved automatically in `%APPDATA%\CodexUsage\settings.json`. The fork shares this file with the upstream app; run one copy at a time.
 
+When Codex weekly quota reaches 0%, **Usage display** offers **Use one Codex banked reset**. This requires the Codex CLI and an available reset on its signed-in account. The widget asks before using one.
+
 ## Troubleshooting
+
+- **Antigravity: No export, Read error, Stale, or No quota:** check that the exporter is running and that its local snapshot contains current Gemini data. Hover over the tray icon for details.
 
 - **Missing credentials (`!`):** sign in to the relevant CLI or app, then refresh the widget.
 - **Network error (`NET` / `网络`):** check your connection and proxy. Usage requests use proxy environment variables first, then the enabled Windows manual proxy. PAC scripts are not supported.

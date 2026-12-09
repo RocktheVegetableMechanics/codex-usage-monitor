@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod antigravity;
+mod codex_reset;
 mod diagnose;
 mod localization;
 mod models;
