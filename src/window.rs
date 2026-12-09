@@ -78,6 +78,8 @@ struct AppState {
     show_claude_code: bool,
     show_codex: bool,
     show_antigravity: bool,
+    antigravity_auto_refresh: bool,
+    antigravity_refresh: crate::antigravity::RefreshState,
     show_session_window: bool,
     show_codex_session: bool,
     show_antigravity_session: bool,
@@ -147,7 +149,9 @@ const IDM_LANG_SIMPLIFIED_CHINESE: u16 = 51;
 const IDM_MODEL_CLAUDE_CODE: u16 = 60;
 const IDM_MODEL_CODEX: u16 = 61;
 const IDM_MODEL_ANTIGRAVITY: u16 = 62;
-const IDM_REGISTER_ANTIGRAVITY: u16 = 63;
+const IDM_REFRESH_ANTIGRAVITY: u16 = 63;
+const IDM_AUTO_REFRESH_ANTIGRAVITY: u16 = 64;
+const TIMER_ANTIGRAVITY: usize = 5;
 const IDM_SHOW_SESSION_WINDOW: u16 = 71;
 const IDM_SHOW_WEEKLY_WINDOW: u16 = 72;
 const IDM_SHOW_CODEX_SESSION: u16 = 73;
@@ -483,6 +487,8 @@ struct SettingsFile {
     show_codex: bool,
     #[serde(default = "default_show_antigravity")]
     show_antigravity: bool,
+    #[serde(default)]
+    antigravity_auto_refresh: bool,
     #[serde(default = "default_show_usage_window")]
     show_session_window: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -514,6 +520,7 @@ impl Default for SettingsFile {
             show_claude_code: false,
             show_codex: true,
             show_antigravity: false,
+            antigravity_auto_refresh: false,
             show_session_window: true,
             show_codex_session: None,
             show_antigravity_session: None,
@@ -659,6 +666,7 @@ fn save_state_settings() {
             show_claude_code: s.show_claude_code,
             show_codex: s.show_codex,
             show_antigravity: s.show_antigravity,
+            antigravity_auto_refresh: s.antigravity_auto_refresh,
             show_session_window: s.show_session_window,
             show_codex_session: Some(s.show_codex_session),
             show_antigravity_session: Some(s.show_antigravity_session),
@@ -717,9 +725,11 @@ impl AppState {
     fn usage_rows(&self) -> [[bool; 3]; 2] {
         let enabled = self.enabled_services();
         let data = self.data.as_ref().filter(|_| self.last_poll_ok);
-        let providers = data.map_or([None; 3], |data| [
-            data.claude_code.as_ref(), data.codex.as_ref(), data.antigravity.as_ref(),
-        ]);
+        let providers = [
+            data.and_then(|data| data.claude_code.as_ref()),
+            data.and_then(|data| data.codex.as_ref()),
+            self.antigravity_refresh.quota(),
+        ];
         let mut short = short_rows(enabled, self.short_preferences(), providers.map(|usage|
             usage.map_or(!self.show_weekly_window, |usage| usage.session.present)
         ));
@@ -727,10 +737,13 @@ impl AppState {
             && providers[i].map_or(true, |usage| usage.weekly.present));
         // Keep a status line when the chosen periods are absent for every service.
         if !short.into_iter().chain(weekly).any(|visible| visible) {
+            let mut fallback = enabled;
+            // A successful CLI response gives us the actual Antigravity periods.
+            fallback[2] &= providers[2].is_none();
             if self.show_weekly_window {
-                return [short, enabled];
+                return [short, fallback];
             }
-            short = short_rows(enabled, self.short_preferences(), [true; 3]);
+            short = short_rows(fallback, self.short_preferences(), [true; 3]);
         }
         [short, weekly]
     }
@@ -806,21 +819,6 @@ fn collect_low_quota_alerts(state: &mut AppState, data: &AppUsageData) -> Vec<Qu
                 tray_icon::TrayIconKind::Codex,
                 "codex",
                 strings.codex_model,
-                usage,
-                strings,
-            );
-        }
-    }
-    if state.show_antigravity {
-        if let Some(usage) = data.antigravity.as_ref() {
-            append_provider_alerts(
-                &mut alerts,
-                &mut state.notified_quota_windows,
-                threshold,
-                state.language,
-                tray_icon::TrayIconKind::Antigravity,
-                "antigravity",
-                strings.antigravity_model,
                 usage,
                 strings,
             );
@@ -925,11 +923,11 @@ fn append_quota_alert(
 fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
     let state = lock_state();
     match state.as_ref() {
-        Some(s) if s.last_poll_ok => {
+        Some(s) if s.last_poll_ok || s.show_antigravity => {
             let mut services = Vec::new();
             let strings = s.language.strings();
             let [short, weekly] = s.usage_rows();
-            if s.show_claude_code {
+            if s.show_claude_code && s.last_poll_ok {
                 services.push(service_tooltip(
                     strings.claude_code_model,
                     &s.session_text,
@@ -938,7 +936,7 @@ fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
                     weekly[0],
                 ));
             }
-            if s.show_codex {
+            if s.show_codex && s.last_poll_ok {
                 services.push(service_tooltip(
                     strings.codex_model,
                     &s.codex_session_text,
@@ -948,17 +946,11 @@ fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
                 ));
             }
             if s.show_antigravity {
-                let chinese = s.language == LanguageId::SimplifiedChinese;
-                if let Some(error) = s.data.as_ref().and_then(|data| data.antigravity_error) {
-                    services.push(format!("{}: {}", strings.antigravity_model, snapshot_status(error, chinese).1));
+                let tooltip = antigravity_tooltip(s, short[2], weekly[2]);
+                if s.antigravity_refresh.error.is_some() {
+                    services.insert(0, tooltip);
                 } else {
-                    services.push(service_tooltip(
-                    strings.antigravity_model,
-                    &s.antigravity_session_text,
-                    &s.antigravity_weekly_text,
-                        short[2],
-                        weekly[2],
-                    ));
+                    services.push(tooltip);
                 }
             }
             services.retain(|line| !line.is_empty());
@@ -1212,21 +1204,153 @@ fn schedule_auto_update_check(hwnd: HWND) {
     }
 }
 
-fn snapshot_status(error: crate::antigravity::SnapshotError, chinese: bool) -> (&'static str, &'static str) {
-    use crate::antigravity::SnapshotError::*;
+fn antigravity_status(error: crate::antigravity::QuotaError, chinese: bool) -> (&'static str, &'static str) {
+    use crate::antigravity::QuotaError::*;
     match (error, chinese) {
-        (Missing, true) => ("未连接", "请配置 Antigravity 额度读取，并重启 Antigravity。"),
-        (Missing, false) => ("Not connected", "Set up Antigravity quota and restart Antigravity."),
-        (Invalid, true) => ("读取失败", "无法读取额度快照。"),
-        (Invalid, false) => ("Read error", "Unable to read the quota snapshot."),
-        (Stale, true) => ("已过期", "请检查 Antigravity 和 Codex Usage Quota 是否正在运行。"),
-        (Stale, false) => ("Stale", "Check that Antigravity and Codex Usage Quota are running."),
-        (NoGeminiQuota, true) => ("无额度", "快照中没有 Gemini 的 5 小时或每周额度。"),
-        (NoGeminiQuota, false) => ("No quota", "No Gemini 5-hour or weekly quota in the snapshot."),
+        (MissingCli, true) => ("缺少 CLI", "请安装 Antigravity CLI 1.5.22 或更新版本。"),
+        (MissingCli, false) => ("No CLI", "Install Antigravity CLI 1.5.22 or later."),
+        (OldCli, true) => ("CLI 版本低", "请更新 Antigravity CLI 至 1.5.22 或更新版本。"),
+        (OldCli, false) => ("Old CLI", "Update Antigravity CLI to 1.5.22 or later."),
+        (NotSignedIn, true) => ("未登录", "请在 Antigravity CLI 中登录。"),
+        (NotSignedIn, false) => ("Sign in", "Sign in through Antigravity CLI."),
+        (Unavailable, true) => ("查询失败", "Antigravity 额度查询失败。"),
+        (Unavailable, false) => ("Query failed", "Antigravity quota query failed."),
+        (Invalid, true) => ("读取失败", "无法读取 Antigravity CLI 的额度。"),
+        (Invalid, false) => ("Read error", "Could not read Antigravity CLI quota."),
+        (NoGeminiQuota, true) => ("无额度", "CLI 未返回 Gemini 的 5 小时或每周额度。"),
+        (NoGeminiQuota, false) => ("No quota", "The CLI returned no Gemini 5-hour or weekly quota."),
+    }
+}
+
+fn antigravity_tooltip(state: &AppState, show_short: bool, show_weekly: bool) -> String {
+    let chinese = state.language == LanguageId::SimplifiedChinese;
+    let refresh = &state.antigravity_refresh;
+    let status = match refresh.error {
+        Some(error) => antigravity_status(error, chinese).1,
+        None if refresh.in_flight && chinese => "正在刷新 Antigravity",
+        None if refresh.in_flight => "Refreshing Antigravity",
+        None if refresh.quota().is_none() && chinese => "右键刷新 Antigravity 额度",
+        None if refresh.quota().is_none() => "Right-click to refresh Antigravity quota",
+        None => "",
+    };
+    let summary = service_tooltip("Antigravity", &state.antigravity_session_text,
+        &state.antigravity_weekly_text, show_short, show_weekly);
+    let timestamp = refresh.last_success.as_ref().filter(|_| refresh.error.is_some())
+        .and_then(|(time, _)| format_precise_reset_time(Some(*time)))
+        .map(|time| format!("{}: {time}", if chinese { "额度更新" } else { "Quota updated" }));
+    [status, timestamp.as_deref().unwrap_or(""), &summary]
+        .into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+fn refresh_antigravity_texts(state: &mut AppState) {
+    let strings = state.language.strings();
+    let chinese = state.language == LanguageId::SimplifiedChinese;
+    let reset_time = state.display_mode.reset_time();
+    let refresh = &state.antigravity_refresh;
+    let now = SystemTime::now();
+    let format = |section: &crate::models::UsageSection, kind| {
+        if !section.present {
+            return (100.0, "--".to_string());
+        }
+        if !section.is_current(now) {
+            return (100.0, if chinese { "待更新" } else { "Waiting" }.to_string());
+        }
+        let line = poller::format_line(section, strings, chinese, reset_time, kind);
+        let line = if refresh.error.is_some() { format!("~{line}") } else { line };
+        (section.percentage, line)
+    };
+    if let Some(quota) = refresh.quota() {
+        (state.antigravity_session_percent, state.antigravity_session_text) =
+            format(&quota.session, poller::UsageWindowKind::Session);
+        (state.antigravity_weekly_percent, state.antigravity_weekly_text) =
+            format(&quota.weekly, poller::UsageWindowKind::Weekly);
+    } else {
+        let label = match refresh.error {
+            Some(error) => antigravity_status(error, chinese).0,
+            None if refresh.in_flight => "...",
+            None if chinese => "待刷新",
+            None => "Refresh",
+        };
+        state.antigravity_session_percent = 100.0;
+        state.antigravity_weekly_percent = 100.0;
+        state.antigravity_session_text = label.to_string();
+        state.antigravity_weekly_text = label.to_string();
+    }
+}
+
+fn refresh_antigravity(hwnd: HWND) {
+    let start = {
+        let mut lock = lock_state();
+        lock.as_mut().is_some_and(|state| {
+            if !state.show_antigravity || !state.antigravity_refresh.begin() {
+                return false;
+            }
+            refresh_antigravity_texts(state);
+            true
+        })
+    };
+    if !start {
+        return;
+    }
+    render_layered();
+    sync_tray_icons(hwnd);
+    let target = SendHwnd::from_hwnd(hwnd);
+    std::thread::spawn(move || {
+        let result = crate::antigravity::query();
+        if let Err(error) = &result {
+            diagnose::log(format!("Antigravity CLI query: {error:?}"));
+        }
+        let alerts = {
+            let mut lock = lock_state();
+            let mut alerts = Vec::new();
+            if let Some(state) = lock.as_mut() {
+                state.antigravity_refresh.finish(result, SystemTime::now());
+                append_antigravity_alerts(state, &mut alerts);
+                refresh_antigravity_texts(state);
+            }
+            alerts
+        };
+        let hwnd = target.to_hwnd();
+        for alert in &alerts {
+            tray_icon::notify_balloon(hwnd, alert.kind, &alert.title, &alert.message);
+        }
+        if !alerts.is_empty() {
+            save_state_settings();
+        }
+        unsafe { let _ = PostMessageW(hwnd, WM_APP_USAGE_UPDATED, WPARAM(0), LPARAM(0)); }
+    });
+}
+
+fn append_antigravity_alerts(state: &mut AppState, alerts: &mut Vec<QuotaAlert>) {
+    if !state.show_antigravity || state.alert_threshold_percent == 0
+        || state.antigravity_refresh.error.is_some()
+    {
+        return;
+    }
+    if let Some(quota) = state.antigravity_refresh.quota() {
+        let strings = state.language.strings();
+        append_provider_alerts(
+            alerts, &mut state.notified_quota_windows, state.alert_threshold_percent,
+            state.language, tray_icon::TrayIconKind::Antigravity, "antigravity",
+            strings.antigravity_model, quota, strings,
+        );
+    }
+}
+
+fn schedule_antigravity_refresh(hwnd: HWND) {
+    let interval = lock_state().as_ref()
+        .filter(|state| state.show_antigravity && state.antigravity_auto_refresh)
+        .map(|state| state.poll_interval_ms);
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_ANTIGRAVITY);
+        if let Some(interval) = interval {
+            SetTimer(hwnd, TIMER_ANTIGRAVITY, interval, None);
+        }
     }
 }
 
 fn refresh_usage_texts(state: &mut AppState) {
+    refresh_antigravity_texts(state);
     if !state.last_poll_ok {
         return;
     }
@@ -1265,28 +1389,6 @@ fn refresh_usage_texts(state: &mut AppState) {
         (state.codex_weekly_percent, state.codex_weekly_text) = (100.0, "!".to_string());
     }
 
-    if let Some(antigravity) = data.antigravity.as_ref() {
-        let now = SystemTime::now();
-        let format = |section: &crate::models::UsageSection, kind| {
-            if section.is_current(now) {
-                (section.percentage, poller::format_line(section, strings, chinese, show_reset_time, kind))
-            } else if section.present {
-                (100.0, if chinese { "待更新" } else { "Waiting" }.to_string())
-            } else {
-                (100.0, "--".to_string())
-            }
-        };
-        (state.antigravity_session_percent, state.antigravity_session_text) =
-            format(&antigravity.session, poller::UsageWindowKind::Session);
-        (state.antigravity_weekly_percent, state.antigravity_weekly_text) =
-            format(&antigravity.weekly, poller::UsageWindowKind::Weekly);
-    } else if state.show_antigravity {
-        let label = data.antigravity_error.map_or("--", |error| snapshot_status(error, chinese).0);
-        state.antigravity_session_percent = 100.0;
-        state.antigravity_weekly_percent = 100.0;
-        state.antigravity_session_text = label.to_string();
-        state.antigravity_weekly_text = label.to_string();
-    }
 }
 
 fn set_window_title(hwnd: HWND, strings: Strings) {
@@ -2100,6 +2202,8 @@ pub fn run() {
                 show_claude_code: settings.show_claude_code,
                 show_codex: settings.show_codex,
                 show_antigravity: settings.show_antigravity,
+                antigravity_auto_refresh: settings.antigravity_auto_refresh,
+                antigravity_refresh: crate::antigravity::RefreshState::default(),
                 show_session_window: settings.show_session_window,
                 show_codex_session: settings.show_codex_session.unwrap_or(settings.show_session_window),
                 show_antigravity_session: settings.show_antigravity_session.unwrap_or(settings.show_session_window),
@@ -2146,6 +2250,10 @@ pub fn run() {
             );
         }
 
+        if let Some(state) = lock_state().as_mut() {
+            refresh_antigravity_texts(state);
+        }
+
         // Register system tray icon(s)
         sync_tray_icons(hwnd);
 
@@ -2168,6 +2276,10 @@ pub fn run() {
                 .unwrap_or(POLL_15_MIN)
         };
         SetTimer(hwnd, TIMER_POLL, initial_poll_ms, None);
+        schedule_antigravity_refresh(hwnd);
+        if settings.show_antigravity && settings.antigravity_auto_refresh {
+            refresh_antigravity(hwnd);
+        }
 
         // Watch for explorer.exe restarts so we can re-embed and re-add the tray
         // icon (the shell discards tray registrations when it restarts). This
@@ -2654,15 +2766,15 @@ fn poll_error_display_label(error: poller::PollError, language: LanguageId) -> &
 
 fn do_poll(send_hwnd: SendHwnd) {
     let hwnd = send_hwnd.to_hwnd();
-    let (show_claude_code, show_codex, show_antigravity) = {
+    let (show_claude_code, show_codex) = {
         let state = lock_state();
         state
             .as_ref()
-            .map(|s| (s.show_claude_code, s.show_codex, s.show_antigravity))
-            .unwrap_or((true, false, false))
+            .map(|s| (s.show_claude_code, s.show_codex))
+            .unwrap_or((true, false))
     };
 
-    match poller::poll(show_claude_code, show_codex, show_antigravity) {
+    match poller::poll(show_claude_code, show_codex) {
         Ok(data) => {
             let mut state = lock_state();
             let mut quota_alerts = Vec::new();
@@ -2734,8 +2846,6 @@ fn do_poll(send_hwnd: SendHwnd) {
                     s.weekly_percent = 100.0;
                     s.codex_session_percent = 100.0;
                     s.codex_weekly_percent = 100.0;
-                    s.antigravity_session_percent = 100.0;
-                    s.antigravity_weekly_percent = 100.0;
                     match auth_watch {
                         Some((watch_mode, watch_snapshot)) => {
                             // Only show the balloon on the first failure so it doesn't spam.
@@ -2750,8 +2860,6 @@ fn do_poll(send_hwnd: SendHwnd) {
                             s.weekly_text = "!".to_string();
                             s.codex_session_text = "!".to_string();
                             s.codex_weekly_text = "!".to_string();
-                            s.antigravity_session_text = "!".to_string();
-                            s.antigravity_weekly_text = "!".to_string();
                             s.retry_count = s.retry_count.saturating_add(1);
                             unsafe {
                                 let _ = KillTimer(hwnd, TIMER_POLL);
@@ -2771,8 +2879,6 @@ fn do_poll(send_hwnd: SendHwnd) {
                             s.weekly_text = label.clone();
                             s.codex_session_text = label.clone();
                             s.codex_weekly_text = label.clone();
-                            s.antigravity_session_text = label.clone();
-                            s.antigravity_weekly_text = label;
                             s.retry_count = s.retry_count.saturating_add(1);
                             let backoff = RETRY_BASE_MS.saturating_mul(
                                 1u32.checked_shl(s.retry_count - 1).unwrap_or(u32::MAX),
@@ -2841,51 +2947,20 @@ fn schedule_countdown_timer() {
     };
 
     let hwnd = s.hwnd.to_hwnd();
-    if !s.last_poll_ok {
-        unsafe {
-            let _ = KillTimer(hwnd, TIMER_COUNTDOWN);
-            let _ = KillTimer(hwnd, TIMER_RESET_POLL);
-        }
-        return;
+    let data = s.data.as_ref().filter(|_| s.last_poll_ok);
+    if data.is_some_and(poller::app_is_past_reset) {
+        unsafe { SetTimer(hwnd, TIMER_RESET_POLL, 5_000, None); }
+    } else {
+        unsafe { let _ = KillTimer(hwnd, TIMER_RESET_POLL); }
     }
-
-    let data = match &s.data {
-        Some(d) => d,
-        None => return,
-    };
-
-    // If a reset time has passed, poll every 5s to pick up fresh data
-    if poller::app_is_past_reset(data) {
-        unsafe {
-            SetTimer(hwnd, TIMER_RESET_POLL, 5_000, None);
-        }
-    }
-
-    let delays = [
-        data.claude_code
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.session.resets_at)),
-        data.claude_code
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
-        data.codex
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.session.resets_at)),
-        data.codex
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
-        data.antigravity
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.session.resets_at)),
-        data.antigravity
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
-        data.antigravity.as_ref().and_then(|usage| usage.session.valid_until)
-            .and_then(|until| until.duration_since(SystemTime::now()).ok()),
-        data.antigravity.as_ref().and_then(|usage| usage.weekly.valid_until)
-            .and_then(|until| until.duration_since(SystemTime::now()).ok()),
-    ];
-    let min_delay = delays.into_iter().flatten().min();
+    let now = SystemTime::now();
+    let min_delay = [
+        data.and_then(|data| data.claude_code.as_ref()),
+        data.and_then(|data| data.codex.as_ref()),
+        s.show_antigravity.then(|| s.antigravity_refresh.quota()).flatten(),
+    ].into_iter().flatten().flat_map(|quota| [&quota.session, &quota.weekly])
+        .filter(|section| section.is_current(now))
+        .filter_map(|section| poller::time_until_display_change(section.resets_at)).min();
 
     let ms = min_delay
         .unwrap_or(Duration::from_secs(60))
@@ -2929,11 +3004,6 @@ fn update_display() {
         Some(s) => s,
         None => return,
     };
-
-    // Don't overwrite error text with stale cached data
-    if !s.last_poll_ok {
-        return;
-    }
 
     refresh_usage_texts(s);
 }
@@ -3183,6 +3253,11 @@ unsafe extern "system" fn wnd_proc(
                         None => {}
                     }
                 }
+                TIMER_ANTIGRAVITY => {
+                    if lock_state().as_ref().is_some_and(|s| s.antigravity_auto_refresh) {
+                        refresh_antigravity(hwnd);
+                    }
+                }
                 TIMER_COUNTDOWN => {
                     update_display();
                     render_layered();
@@ -3423,6 +3498,7 @@ unsafe extern "system" fn wnd_proc(
                             s.force_notify_auth_error = true;
                         }
                     }
+                    refresh_antigravity(hwnd);
                     render_layered();
                     let sh = SendHwnd::from_hwnd(hwnd);
                     std::thread::spawn(move || {
@@ -3501,6 +3577,7 @@ unsafe extern "system" fn wnd_proc(
                     save_state_settings();
                     // Reset the poll timer with the new interval
                     SetTimer(hwnd, TIMER_POLL, new_interval, None);
+                    schedule_antigravity_refresh(hwnd);
                 }
                 IDM_SHOW_SESSION_WINDOW | IDM_SHOW_CODEX_SESSION | IDM_SHOW_ANTIGRAVITY_SESSION
                 | IDM_SHOW_WEEKLY_WINDOW => {
@@ -3587,10 +3664,12 @@ unsafe extern "system" fn wnd_proc(
                             if threshold == 0 {
                                 s.notified_quota_windows.clear();
                                 Vec::new()
-                            } else if let Some(data) = s.data.clone() {
-                                collect_low_quota_alerts(s, &data)
                             } else {
-                                Vec::new()
+                                let mut alerts = s.data.clone().map_or_else(Vec::new, |data| {
+                                    collect_low_quota_alerts(s, &data)
+                                });
+                                append_antigravity_alerts(s, &mut alerts);
+                                alerts
                             }
                         } else {
                             Vec::new()
@@ -3601,23 +3680,16 @@ unsafe extern "system" fn wnd_proc(
                     }
                     save_state_settings();
                 }
-                IDM_REGISTER_ANTIGRAVITY => {
-                    let chinese = lock_state().as_ref()
-                        .is_some_and(|state| state.language == LanguageId::SimplifiedChinese);
-                    match crate::antigravity_sidecar::register() {
-                        Ok(()) => show_info_message(hwnd, "Antigravity", if chinese {
-                            "已启用 Codex Usage Quota。请重启 Antigravity，然后勾选监控服务 → Antigravity。"
-                        } else {
-                            "Codex Usage Quota is enabled. Restart Antigravity, then select Monitored services → Antigravity."
-                        }),
-                        Err(error) => {
-                            diagnose::log_error("register Antigravity sidecar", error);
-                            show_error_message(hwnd, "Antigravity", if chinese {
-                                "无法登记 Antigravity 额度读取。"
-                            } else {
-                                "Could not register Antigravity quota monitoring."
-                            });
-                        }
+                IDM_REFRESH_ANTIGRAVITY => refresh_antigravity(hwnd),
+                IDM_AUTO_REFRESH_ANTIGRAVITY => {
+                    let enabled = lock_state().as_mut().is_some_and(|state| {
+                        state.antigravity_auto_refresh = !state.antigravity_auto_refresh;
+                        state.antigravity_auto_refresh && state.show_antigravity
+                    });
+                    save_state_settings();
+                    schedule_antigravity_refresh(hwnd);
+                    if enabled {
+                        refresh_antigravity(hwnd);
                     }
                 }
                 IDM_MODEL_CLAUDE_CODE | IDM_MODEL_CODEX | IDM_MODEL_ANTIGRAVITY => {
@@ -3651,11 +3723,15 @@ unsafe extern "system" fn wnd_proc(
                             s.weekly_text = "...".to_string();
                             s.codex_session_text = "...".to_string();
                             s.codex_weekly_text = "...".to_string();
-                            s.antigravity_session_text = "...".to_string();
-                            s.antigravity_weekly_text = "...".to_string();
                         }
                     }
                     save_state_settings();
+                    schedule_antigravity_refresh(hwnd);
+                    if id == IDM_MODEL_ANTIGRAVITY && lock_state().as_ref()
+                        .is_some_and(|state| state.show_antigravity && state.antigravity_auto_refresh)
+                    {
+                        refresh_antigravity(hwnd);
+                    }
                     position_at_taskbar();
                     render_layered();
                     sync_tray_icons(hwnd);
@@ -3924,14 +4000,23 @@ fn show_context_menu(hwnd: HWND) {
             PCWSTR::from_raw(antigravity_model.as_ptr()),
         );
 
-        let install_quota = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
-            "配置 Antigravity 额度读取…"
-        } else {
-            "Set up Antigravity quota…"
-        });
+        let (auto_refresh, refreshing) = lock_state().as_ref()
+            .map(|state| (state.antigravity_auto_refresh, state.antigravity_refresh.in_flight))
+            .unwrap_or_default();
+        let chinese = language == LanguageId::SimplifiedChinese;
+        let refresh_menu = CreatePopupMenu().unwrap();
+        let refresh_label = native_interop::wide_str(if chinese { "立即刷新" } else { "Refresh now" });
+        let refresh_flags = if show_antigravity && !refreshing { MENU_ITEM_FLAGS(0) } else { MF_GRAYED };
+        let _ = AppendMenuW(refresh_menu, refresh_flags, IDM_REFRESH_ANTIGRAVITY as usize,
+            PCWSTR::from_raw(refresh_label.as_ptr()));
+        let auto_label = native_interop::wide_str(if chinese { "定时刷新" } else { "Automatic refresh" });
+        let auto_flags = if auto_refresh { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
+        let _ = AppendMenuW(refresh_menu, auto_flags, IDM_AUTO_REFRESH_ANTIGRAVITY as usize,
+            PCWSTR::from_raw(auto_label.as_ptr()));
+        let refresh_title = native_interop::wide_str(if chinese { "Antigravity 刷新" } else { "Antigravity refresh" });
         let _ = AppendMenuW(models_menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(models_menu, MENU_ITEM_FLAGS(0), IDM_REGISTER_ANTIGRAVITY as usize,
-            PCWSTR::from_raw(install_quota.as_ptr()));
+        let _ = AppendMenuW(models_menu, MF_POPUP, refresh_menu.0 as usize,
+            PCWSTR::from_raw(refresh_title.as_ptr()));
         let models_label = native_interop::wide_str(strings.models);
         let _ = AppendMenuW(
             menu,

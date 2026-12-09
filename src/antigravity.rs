@@ -1,27 +1,185 @@
-use std::fs::File;
+use std::fs;
 use std::io::{self, Read};
-use std::os::windows::fs::MetadataExt;
-use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 
 use crate::models::{UsageData, UsageSection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SnapshotError {
-    Missing,
+pub enum QuotaError {
+    MissingCli,
+    OldCli,
+    NotSignedIn,
+    Unavailable,
     Invalid,
-    Stale,
     NoGeminiQuota,
 }
 
+#[derive(Default)]
+pub struct RefreshState {
+    pub in_flight: bool,
+    pub last_success: Option<(SystemTime, UsageData)>,
+    pub error: Option<QuotaError>,
+}
+
+impl RefreshState {
+    pub fn begin(&mut self) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        self.in_flight = true;
+        true
+    }
+
+    pub fn finish(&mut self, result: Result<UsageData, QuotaError>, now: SystemTime) {
+        self.in_flight = false;
+        match result {
+            Ok(quota) => {
+                self.last_success = Some((now, quota));
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    pub fn quota(&self) -> Option<&UsageData> {
+        self.last_success.as_ref().map(|(_, data)| data)
+    }
+}
+
+pub fn query() -> Result<UsageData, QuotaError> {
+    let cli = find_cli().ok_or(QuotaError::MissingCli)?;
+    let version = run_command(&cli, &["--version"], Duration::from_secs(5))?;
+    if !version.status.success() {
+        return Err(QuotaError::Unavailable);
+    }
+    require_supported_version(&version.stdout)?;
+    let result = run_command(&cli, &["usage", "--json"], Duration::from_secs(30))?;
+    if !result.status.success() {
+        return Err(command_error(&result.stdout, &result.stderr));
+    }
+    parse(&result.stdout)
+}
+
+fn find_cli() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let from_path = std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("agy.exe"))
+        .find(|file| file.is_file());
+    from_path
+        .or_else(|| {
+            let file = dirs::data_local_dir()?.join("agy/bin/agy.exe");
+            file.is_file().then_some(file)
+        })
+        .or_else(|| {
+            let file = dirs::home_dir()?.join(".gemini/bin/agy.exe");
+            file.is_file().then_some(file)
+        })
+}
+
+fn require_supported_version(bytes: &[u8]) -> Result<(), QuotaError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| QuotaError::Invalid)?;
+    let version = text.split_whitespace().find_map(|part| {
+        let part = part.trim_start_matches('v').split('+').next()?;
+        let core = part.split('-').next()?;
+        let components = core.split('.').map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>().ok()?;
+        let version: [u32; 3] = components.try_into().ok()?;
+        Some((version, part.contains('-')))
+    }).ok_or(QuotaError::Invalid)?;
+    if version.0 < [1, 5, 22] || version == ([1, 5, 22], true) {
+        Err(QuotaError::OldCli)
+    } else {
+        Ok(())
+    }
+}
+
+struct Output {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn read_pipe(pipe: impl Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    const MAX_OUTPUT: u64 = 256 * 1024;
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = pipe.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).and_then(|len| {
+            if len as u64 > MAX_OUTPUT {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "quota output too large"))
+            } else {
+                Ok(bytes)
+            }
+        });
+        let _ = send.send(result);
+    });
+    receive
+}
+
+fn run_command(cli: &Path, args: &[&str], timeout: Duration) -> Result<Output, QuotaError> {
+    let mut child = Command::new(cli)
+        .args(args)
+        .current_dir(std::env::temp_dir())
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| QuotaError::Unavailable)?;
+    let stdout = read_pipe(child.stdout.take().expect("piped stdout"));
+    let stderr = read_pipe(child.stderr.take().expect("piped stderr"));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(QuotaError::Unavailable);
+            }
+        }
+    };
+    let receive = |pipe: mpsc::Receiver<io::Result<Vec<u8>>>| {
+        pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| QuotaError::Unavailable)?
+            .map_err(|_| QuotaError::Invalid)
+    };
+    Ok(Output { status, stdout: receive(stdout)?, stderr: receive(stderr)? })
+}
+
+fn command_error(stdout: &[u8], stderr: &[u8]) -> QuotaError {
+    let auth_message = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+        ["not logged in", "not signed in", "not authenticated", "please log in",
+         "please sign in", "authentication required", "login required", "sign-in required",
+         "no credentials", "no authentication", "unauthenticated", "run agy to sign in"]
+            .iter().any(|reason| text.contains(reason))
+    };
+    if auth_message(stdout) || auth_message(stderr) {
+        QuotaError::NotSignedIn
+    } else {
+        QuotaError::Unavailable
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Snapshot {
-    schema_version: u32,
-    exported_at: u64,
-    quota: Quota,
+struct Response {
+    status: String,
+    command: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct UsageCommand {
+    name: String,
+    data: Quota,
 }
 
 #[derive(Deserialize)]
@@ -31,138 +189,177 @@ struct Quota {
 
 #[derive(Deserialize)]
 struct Group {
-    id: String,
     buckets: Vec<Bucket>,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Bucket {
-    window_kind: String,
-    remaining_pct: Option<f64>,
-    reset_ms: Option<u64>,
+    id: String,
+    window: String,
+    remaining_fraction: Option<f64>,
+    reset_time: Option<String>,
+    #[serde(default)]
+    disabled: bool,
 }
 
-fn read_local_file(path: &Path) -> Result<Vec<u8>, SnapshotError> {
-    const LIMIT: u64 = 64 * 1024;
-    const REPARSE_POINT: u32 = 0x400;
-    let meta = path.symlink_metadata().map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            SnapshotError::Missing
-        } else {
-            SnapshotError::Invalid
-        }
-    })?;
-    if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 || meta.len() > LIMIT {
-        return Err(SnapshotError::Invalid);
+fn parse(bytes: &[u8]) -> Result<UsageData, QuotaError> {
+    let response: Response = serde_json::from_slice(bytes).map_err(|_| QuotaError::Invalid)?;
+    if response.status != "SUCCESS" {
+        return Err(command_error(bytes, b""));
     }
-    let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
-        .map_err(|_| SnapshotError::Invalid)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(SnapshotError::Invalid);
-    }
-    Ok(bytes)
-}
-
-pub fn read() -> Result<UsageData, SnapshotError> {
-    let dir = crate::antigravity_sidecar::cache_dir().ok_or(SnapshotError::Missing)?;
-    let snapshot = read_local_file(&dir.join("quota.json"))?;
-    parse(&snapshot, SystemTime::now(), 60)
-}
-
-fn parse(bytes: &[u8], now: SystemTime, interval: u64) -> Result<UsageData, SnapshotError> {
-    let snapshot: Snapshot = serde_json::from_slice(bytes).map_err(|_| SnapshotError::Invalid)?;
-    let exported = epoch_ms(snapshot.exported_at).ok_or(SnapshotError::Invalid)?;
-    if snapshot.schema_version != 1 || exported > now {
-        return Err(SnapshotError::Invalid);
-    }
-    let expires = exported + Duration::from_secs(180.max(2 * interval));
-    if now >= expires {
-        return Err(SnapshotError::Stale);
+    let cmd: UsageCommand = serde_json::from_value(response.command.ok_or(QuotaError::Invalid)?)
+        .map_err(|_| QuotaError::Invalid)?;
+    if cmd.name != "usage" {
+        return Err(QuotaError::Invalid);
     }
     let mut usage = UsageData::default();
-    for bucket in snapshot.quota.groups.into_iter()
-        .filter(|group| group.id == "gemini")
-        .flat_map(|group| group.buckets)
-    {
-        let slot = match bucket.window_kind.as_str() {
+    for bucket in cmd.data.groups.into_iter().flat_map(|group| group.buckets) {
+        if bucket.disabled || !bucket.id.starts_with("gemini-") {
+            continue;
+        }
+        let slot = match bucket.window.as_str() {
             "5h" => &mut usage.session,
             "weekly" => &mut usage.weekly,
             _ => continue,
         };
-        let Some(remaining) = bucket.remaining_pct.filter(|v| (0.0..=100.0).contains(v)) else {
+        let Some(remaining) = bucket.remaining_fraction.filter(|v| (0.0..=1.0).contains(v)) else {
             continue;
         };
-        let used = 100.0 - remaining;
+        let used = (1.0 - remaining) * 100.0;
         if !slot.present || used > slot.percentage {
-            let reset = bucket.reset_ms.and_then(epoch_ms);
+            let reset = bucket.reset_time.as_deref().and_then(parse_reset_time);
             *slot = UsageSection::new(used, reset);
-            slot.valid_until = Some(reset.map_or(expires, |time| time.min(expires)));
+            slot.valid_until = reset;
         }
     }
     if usage.session.present || usage.weekly.present {
         Ok(usage)
     } else {
-        Err(SnapshotError::NoGeminiQuota)
+        Err(QuotaError::NoGeminiQuota)
     }
 }
 
-fn epoch_ms(ms: u64) -> Option<SystemTime> {
-    (ms > 0).then(|| UNIX_EPOCH.checked_add(Duration::from_millis(ms))).flatten()
+fn parse_reset_time(value: &str) -> Option<SystemTime> {
+    let (_, clock) = value.split_once('T')?;
+    let Some(index) = clock.find(['+', '-']) else {
+        return crate::poller::parse_iso8601(Some(value));
+    };
+    let (base, offset) = value.split_at(value.len() - clock.len() + index);
+    let (hours, minutes) = offset[1..].split_once(':')?;
+    let hours: u64 = hours.parse().ok().filter(|&hours| hours < 24)?;
+    let minutes: u64 = minutes.parse().ok().filter(|&minutes| minutes < 60)?;
+    let adjustment = Duration::from_secs(hours * 3600 + minutes * 60);
+    let local = crate::poller::parse_iso8601(Some(base))?;
+    if offset.starts_with('+') {
+        local.checked_sub(adjustment)
+    } else {
+        local.checked_add(adjustment)
+    }
+}
+
+/// Only the known manifest created by this same installation is retired.
+pub fn remove_owned_sidecar_manifest() -> io::Result<()> {
+    let Some(home) = dirs::home_dir() else { return Ok(()) };
+    let path = home.join(".gemini/config/sidecars/codex-usage-quota/sidecar.json");
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !meta.is_file() || meta.len() > 4096 {
+        return Ok(());
+    }
+    let executable = std::env::current_exe()?;
+    if owns_legacy_manifest(&fs::read(&path)?, &executable) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn owns_legacy_manifest(bytes: &[u8], executable: &Path) -> bool {
+    let expected = serde_json::json!({
+        "display_name": "Codex Usage Quota",
+        "description": "Reads Gemini quota for the Codex Usage taskbar widget.",
+        "command": executable,
+        "args": ["--antigravity-sidecar"],
+        "restart_policy": "on-failure",
+        "has_web_ui": false
+    });
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|manifest| manifest == expected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::UNIX_EPOCH;
 
-    fn sample(groups: serde_json::Value, exported: u64) -> Vec<u8> {
+    fn sample(buckets: serde_json::Value) -> Vec<u8> {
         serde_json::to_vec(&json!({
-            "schemaVersion": 1, "exportedAt": exported, "quota": {"groups":groups}
+            "status": "SUCCESS", "command": {"name":"usage","data":{"groups":[{"buckets":buckets}]}}
         })).unwrap()
     }
 
     #[test]
-    fn gemini_windows_use_real_percentages_and_keep_the_matching_reset() {
-        let data = sample(json!([
-            {"id":"claude","buckets":[{"windowKind":"weekly","remainingPct":1}]},
-            {"id":"gemini","buckets":[
-                {"windowKind":"daily","remainingPct":1},
-                {"windowKind":"other","remainingPct":1},
-                {"windowKind":"5h","remainingPct":100},
-                {"windowKind":"weekly","remainingPct":50,"resetMs":800000},
-                {"windowKind":"weekly","remainingPct":0,"resetMs":450000}
-            ]}
-        ]), 100000);
-        let now = epoch_ms(400000).unwrap();
-        let result = parse(&data, now, 300).unwrap();
-        assert!(result.session.is_current(now));
-        assert_eq!(result.session.percentage, 0.0);
-        assert_eq!(result.session.resets_at, None);
-        assert!(result.weekly.is_current(now));
-        assert_eq!(result.weekly.percentage, 100.0);
-        assert_eq!(result.weekly.resets_at, epoch_ms(450000));
-        assert!(!result.weekly.is_current(epoch_ms(450000).unwrap()));
+    fn reads_actual_windows_and_keeps_full_and_zero_quota_distinct_from_absence() {
+        let weekly = json!({"id":"gemini-weekly","window":"weekly","remaining_fraction":0,
+            "reset_time":"2026-12-13T11:49:57+08:00"});
+        let week_only = parse(&sample(json!([weekly]))).unwrap();
+        assert!(!week_only.session.present && week_only.weekly.present);
+        assert_eq!(week_only.weekly.percentage, 100.0);
+        assert_eq!(week_only.weekly.resets_at, Some(UNIX_EPOCH + Duration::from_secs(1797133797)));
+        let both = parse(&sample(json!([
+            weekly,
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":0.1},
+            {"id":"gemini-day","window":"daily","remaining_fraction":0},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":1}
+        ]))).unwrap();
+        assert!(both.session.present && both.weekly.present);
+        assert_eq!(both.session.percentage, 0.0);
+        assert_eq!(both.weekly.percentage, 100.0);
     }
 
     #[test]
-    fn missing_bad_and_stale_snapshots_are_distinct_from_a_missing_window() {
-        let missing = std::env::temp_dir().join(format!("codex-unused-{}-snapshot.json", std::process::id()));
-        assert_eq!(read_local_file(&missing).unwrap_err(), SnapshotError::Missing);
-        let now = epoch_ms(500000).unwrap();
-        assert_eq!(parse(b"{", now, 300).unwrap_err(), SnapshotError::Invalid);
-        let other = sample(json!([{"id":"argon","buckets":[]}]), 200000);
-        assert_eq!(parse(&other, now, 300).unwrap_err(), SnapshotError::NoGeminiQuota);
-        for window in ["5h", "weekly"] {
-            let data = sample(json!([{"id":"gemini","buckets":[
-                {"windowKind":window,"remainingPct":55}
-            ]}]), 200000);
-            let result = parse(&data, now, 300).unwrap();
-            assert_eq!(result.session.present, window == "5h");
-            assert_eq!(result.weekly.present, window == "weekly");
-            assert_eq!(parse(&data, epoch_ms(800000).unwrap(), 300).unwrap_err(), SnapshotError::Stale);
-        }
+    fn concurrent_refreshes_share_one_request_and_failure_preserves_the_last_sample() {
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+        let mut state = RefreshState::default();
+        assert!(state.begin());
+        assert!(!state.begin());
+        let quota = parse(&sample(json!([{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5}]))).unwrap();
+        state.finish(Ok(quota), now);
+        assert!(state.begin());
+        assert!(!state.begin());
+        state.finish(Err(QuotaError::Unavailable), now + Duration::from_secs(60));
+        assert_eq!(state.last_success.as_ref().unwrap().0, now);
+        assert_eq!(state.quota().unwrap().weekly.percentage, 50.0);
+        assert_eq!(state.error, Some(QuotaError::Unavailable));
+        assert!(state.begin());
+    }
+
+    #[test]
+    fn classifies_unsupported_cli_and_auth_failure_without_logging_output() {
+        assert_eq!(require_supported_version(b"1.5.20\r\n"), Err(QuotaError::OldCli));
+        assert_eq!(require_supported_version(b"1.5.22"), Ok(()));
+        assert_eq!(require_supported_version(b"agy v1.5.26"), Ok(()));
+        assert_eq!(parse(br#"{"status":"ERROR","response":"Please sign in","command":{"name":"usage","data":null}}"#)
+            .unwrap_err(), QuotaError::NotSignedIn);
+        assert_eq!(parse(b"{").unwrap_err(), QuotaError::Invalid);
+        assert_eq!(command_error(b"", b"network timeout"), QuotaError::Unavailable);
+    }
+
+    #[test]
+    fn unrelated_or_modified_sidecar_manifests_are_left_alone() {
+        let executable = Path::new(r"C:\Apps\codex-usage.exe");
+        let mut own = json!({
+            "display_name": "Codex Usage Quota",
+            "description": "Reads Gemini quota for the Codex Usage taskbar widget.",
+            "command": executable,
+            "args": ["--antigravity-sidecar"],
+            "restart_policy": "on-failure",
+            "has_web_ui": false
+        });
+        assert!(owns_legacy_manifest(&serde_json::to_vec(&own).unwrap(), executable));
+        own["command"] = json!(r"C:\Other\app.exe");
+        assert!(!owns_legacy_manifest(&serde_json::to_vec(&own).unwrap(), executable));
     }
 }

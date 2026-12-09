@@ -1,7 +1,6 @@
 #![windows_subsystem = "windows"]
 
 mod antigravity;
-mod antigravity_sidecar;
 mod codex_reset;
 mod diagnose;
 mod localization;
@@ -15,11 +14,11 @@ mod window;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).is_some_and(|arg| arg == "--antigravity-sidecar") {
-        std::process::exit(antigravity_sidecar::run());
-    }
-    if args.get(1).is_some_and(|arg| arg == "--register-antigravity-sidecar") {
-        std::process::exit(if antigravity_sidecar::register().is_ok() { 0 } else { 1 });
+    // A previously registered worker must not open a second widget after an update.
+    if matches!(args.get(1).map(String::as_str),
+        Some("--antigravity-sidecar" | "--register-antigravity-sidecar"))
+    {
+        return;
     }
     let diagnose_enabled = args.iter().any(|arg| arg == "--diagnose");
     if diagnose_enabled {
@@ -51,6 +50,9 @@ fn main() {
 
     if diagnose_enabled {
         diagnose::log("entering window::run");
+    }
+    if let Err(error) = antigravity::remove_owned_sidecar_manifest() {
+        diagnose::log_error("retire old Antigravity manifest", error);
     }
     window::run();
 }

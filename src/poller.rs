@@ -97,19 +97,8 @@ struct CodexRateLimitWindow {
     limit_window_seconds: Option<u64>,
 }
 
-pub fn poll(
-    show_claude_code: bool,
-    show_codex: bool,
-    show_antigravity: bool,
-) -> Result<AppUsageData, PollError> {
-    poll_with(
-        show_claude_code,
-        show_codex,
-        show_antigravity,
-        poll_claude_code,
-        poll_codex,
-        crate::antigravity::read,
-    )
+pub fn poll(show_claude_code: bool, show_codex: bool) -> Result<AppUsageData, PollError> {
+    poll_with(show_claude_code, show_codex, poll_claude_code, poll_codex)
 }
 
 /// Whether Claude Code CLI credentials are available from a supported source.
@@ -121,14 +110,12 @@ pub fn claude_code_credentials_available() -> bool {
 fn poll_with(
     show_claude_code: bool,
     show_codex: bool,
-    show_antigravity: bool,
     mut poll_claude_code: impl FnMut() -> Result<UsageData, PollError>,
     mut poll_codex: impl FnMut() -> Result<UsageData, PollError>,
-    mut poll_antigravity: impl FnMut() -> Result<UsageData, crate::antigravity::SnapshotError>,
 ) -> Result<AppUsageData, PollError> {
     let mut data = AppUsageData::default();
     let mut first_error = None;
-    let active_provider_count = show_claude_code as u8 + show_codex as u8 + show_antigravity as u8;
+    let active_provider_count = show_claude_code as u8 + show_codex as u8;
 
     if show_claude_code {
         match poll_claude_code() {
@@ -154,17 +141,7 @@ fn poll_with(
         }
     }
 
-    if show_antigravity {
-        match poll_antigravity() {
-            Ok(antigravity) => data.antigravity = Some(antigravity),
-            Err(error) => {
-                diagnose::log(format!("Antigravity snapshot: {error:?}"));
-                data.antigravity_error = Some(error);
-            }
-        }
-    }
-
-    if data.claude_code.is_none() && data.codex.is_none() && data.antigravity.is_none() && data.antigravity_error.is_none() {
+    if (show_claude_code || show_codex) && data.claude_code.is_none() && data.codex.is_none() {
         Err(first_error.unwrap_or(PollError::RequestFailed))
     } else {
         Ok(data)
@@ -1595,10 +1572,8 @@ mod tests {
         let data = poll_with(
             true,
             true,
-            false,
             || Err(PollError::AuthRequired),
             || Ok(usage_with_session_percent(42.0)),
-            || unreachable!("antigravity is disabled"),
         )
         .expect("codex data should keep the poll successful");
 
@@ -1611,10 +1586,8 @@ mod tests {
         let data = poll_with(
             true,
             true,
-            false,
             || Ok(usage_with_session_percent(64.0)),
             || Err(PollError::RequestFailed),
-            || unreachable!("antigravity is disabled"),
         )
         .expect("claude data should keep the poll successful");
 
@@ -1627,40 +1600,12 @@ mod tests {
         let error = poll_with(
             true,
             true,
-            false,
             || Err(PollError::AuthRequired),
             || Err(PollError::RequestFailed),
-            || unreachable!("antigravity is disabled"),
         )
         .expect_err("all-provider failure should return an error");
 
         assert_eq!(error, PollError::AuthRequired);
     }
 
-    #[test]
-    fn antigravity_failure_does_not_block_codex_when_both_are_enabled() {
-        let data = poll_with(
-            false,
-            true,
-            true,
-            || unreachable!("claude code is disabled"),
-            || Ok(usage_with_session_percent(42.0)),
-            || Err(crate::antigravity::SnapshotError::Missing),
-        )
-        .expect("codex data should keep the poll successful");
-
-        assert!(data.antigravity.is_none());
-        assert_eq!(data.codex.unwrap().session.percentage, 42.0);
-    }
-
-    #[test]
-    fn antigravity_only_keeps_polling_when_the_snapshot_is_missing() {
-        let data = poll_with(
-            false, false, true,
-            || unreachable!(),
-            || unreachable!(),
-            || Err(crate::antigravity::SnapshotError::Missing),
-        ).unwrap();
-        assert_eq!(data.antigravity_error, Some(crate::antigravity::SnapshotError::Missing));
-    }
 }
