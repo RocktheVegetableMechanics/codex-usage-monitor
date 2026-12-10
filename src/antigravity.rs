@@ -127,6 +127,8 @@ fn run_command(cli: &Path, args: &[&str], timeout: Duration) -> Result<Output, Q
     let mut child = Command::new(cli)
         .args(args)
         .current_dir(std::env::temp_dir())
+        // The CLI's detached updater can open its own console on Windows.
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
