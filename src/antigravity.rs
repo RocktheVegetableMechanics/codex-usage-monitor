@@ -23,17 +23,29 @@ pub enum QuotaError {
 #[derive(Default)]
 pub struct RefreshState {
     pub in_flight: bool,
+    last_attempt: Option<SystemTime>,
     pub last_success: Option<(SystemTime, UsageData)>,
     pub error: Option<QuotaError>,
 }
 
 impl RefreshState {
-    pub fn begin(&mut self) -> bool {
+    pub fn begin(&mut self, now: SystemTime) -> bool {
         if self.in_flight {
             return false;
         }
         self.in_flight = true;
+        self.last_attempt = Some(now);
         true
+    }
+
+    pub fn reset_due(&self, now: SystemTime) -> bool {
+        let (Some(quota), Some(attempt)) = (self.quota(), self.last_attempt) else {
+            return false;
+        };
+        // A failed query or an unchanged reset time must not trigger a loop.
+        !self.in_flight && [&quota.session, &quota.weekly].into_iter().any(|section| {
+            section.present && section.resets_at.is_some_and(|reset| attempt < reset && reset <= now)
+        })
     }
 
     pub fn finish(&mut self, result: Result<UsageData, QuotaError>, now: SystemTime) {
@@ -325,17 +337,62 @@ mod tests {
     fn concurrent_refreshes_share_one_request_and_failure_preserves_the_last_sample() {
         let now = UNIX_EPOCH + Duration::from_secs(100);
         let mut state = RefreshState::default();
-        assert!(state.begin());
-        assert!(!state.begin());
+        assert!(state.begin(now));
+        assert!(!state.begin(now));
         let quota = parse(&sample(json!([{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5}]))).unwrap();
         state.finish(Ok(quota), now);
-        assert!(state.begin());
-        assert!(!state.begin());
+        assert!(state.begin(now));
+        assert!(!state.begin(now));
         state.finish(Err(QuotaError::Unavailable), now + Duration::from_secs(60));
         assert_eq!(state.last_success.as_ref().unwrap().0, now);
         assert_eq!(state.quota().unwrap().weekly.percentage, 50.0);
         assert_eq!(state.error, Some(QuotaError::Unavailable));
-        assert!(state.begin());
+        assert!(state.begin(now + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn reset_refresh_fires_once_per_boundary_even_after_failure_or_sleep() {
+        let start = UNIX_EPOCH;
+        let short = start + Duration::from_secs(5 * 3600);
+        let week = start + Duration::from_secs(7 * 86400);
+        let mut state = RefreshState::default();
+        assert!(!state.reset_due(start));
+        assert!(state.begin(start));
+        let quota = UsageData {
+            session: UsageSection::new(40.0, Some(short)),
+            weekly: UsageSection::new(20.0, Some(week)),
+        };
+        state.finish(Ok(quota), start);
+        assert!(!state.reset_due(short - Duration::from_secs(1)));
+        assert!(state.reset_due(short));
+        assert!(state.begin(short));
+        state.finish(Err(QuotaError::Unavailable), short);
+        assert!(!state.reset_due(short + Duration::from_secs(60)));
+        let wake = week + Duration::from_secs(300);
+        assert!(state.reset_due(wake));
+        assert!(state.begin(wake));
+        state.finish(Ok(state.quota().unwrap().clone()), wake);
+        assert!(!state.reset_due(wake));
+    }
+
+    #[test]
+    fn simultaneous_resets_share_an_in_flight_query_and_follow_the_next_window() {
+        let start = UNIX_EPOCH;
+        let reset = start + Duration::from_secs(60);
+        let next = reset + Duration::from_secs(86400);
+        let mut state = RefreshState::default();
+        assert!(state.begin(start));
+        let both = UsageSection::new(75.0, Some(reset));
+        state.finish(Ok(UsageData { session: both.clone(), weekly: both }), start);
+        assert!(state.reset_due(reset));
+        assert!(state.begin(reset));
+        assert!(!state.reset_due(reset));
+        state.finish(Ok(UsageData {
+            weekly: UsageSection::new(0.0, Some(next)),
+            ..UsageData::default()
+        }), reset);
+        assert!(!state.reset_due(reset));
+        assert!(state.reset_due(next));
     }
 
     #[test]

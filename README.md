@@ -66,7 +66,12 @@ Right-click the widget or its tray icon to open the menu.
 | Usage display | Choose which services show 5-hour quota, and turn the weekly row on or off |
 | Monitored services | Enable Codex, Claude Code, or Antigravity |
 
-Enable **Antigravity** under **Monitored services**, then choose **Antigravity refresh → Refresh now**. The widget reads Gemini quota from `agy usage --json`. Refresh is manual by default. Turn on **Automatic refresh** in the same submenu to use the widget's refresh interval.
+Enable **Antigravity** under **Monitored services**, then choose **Antigravity refresh → Refresh now**. The widget reads Gemini quota from `agy usage --json`. Refresh is manual by default.
+
+You can turn on either or both options under **Antigravity refresh**.
+
+- **Automatic refresh** checks quota at the widget's refresh interval.
+- **Refresh on quota reset** (source build) checks quota when you enable it, at startup, and when the 5-hour or weekly quota resets.
 
 Drag the widget to adjust its position or move it to another taskbar. To select a secondary display, Windows must be set to show a taskbar on that display.
 

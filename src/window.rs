@@ -79,6 +79,7 @@ struct AppState {
     show_codex: bool,
     show_antigravity: bool,
     antigravity_auto_refresh: bool,
+    antigravity_refresh_on_reset: bool,
     antigravity_refresh: crate::antigravity::RefreshState,
     show_session_window: bool,
     show_codex_session: bool,
@@ -151,6 +152,7 @@ const IDM_MODEL_CODEX: u16 = 61;
 const IDM_MODEL_ANTIGRAVITY: u16 = 62;
 const IDM_REFRESH_ANTIGRAVITY: u16 = 63;
 const IDM_AUTO_REFRESH_ANTIGRAVITY: u16 = 64;
+const IDM_REFRESH_ANTIGRAVITY_ON_RESET: u16 = 65;
 const TIMER_ANTIGRAVITY: usize = 5;
 const IDM_SHOW_SESSION_WINDOW: u16 = 71;
 const IDM_SHOW_WEEKLY_WINDOW: u16 = 72;
@@ -489,6 +491,8 @@ struct SettingsFile {
     show_antigravity: bool,
     #[serde(default)]
     antigravity_auto_refresh: bool,
+    #[serde(default)]
+    antigravity_refresh_on_reset: bool,
     #[serde(default = "default_show_usage_window")]
     show_session_window: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -521,6 +525,7 @@ impl Default for SettingsFile {
             show_codex: true,
             show_antigravity: false,
             antigravity_auto_refresh: false,
+            antigravity_refresh_on_reset: false,
             show_session_window: true,
             show_codex_session: None,
             show_antigravity_session: None,
@@ -667,6 +672,7 @@ fn save_state_settings() {
             show_codex: s.show_codex,
             show_antigravity: s.show_antigravity,
             antigravity_auto_refresh: s.antigravity_auto_refresh,
+            antigravity_refresh_on_reset: s.antigravity_refresh_on_reset,
             show_session_window: s.show_session_window,
             show_codex_session: Some(s.show_codex_session),
             show_antigravity_session: Some(s.show_antigravity_session),
@@ -1282,7 +1288,7 @@ fn refresh_antigravity(hwnd: HWND) {
     let start = {
         let mut lock = lock_state();
         lock.as_mut().is_some_and(|state| {
-            if !state.show_antigravity || !state.antigravity_refresh.begin() {
+            if !state.show_antigravity || !state.antigravity_refresh.begin(SystemTime::now()) {
                 return false;
             }
             refresh_antigravity_texts(state);
@@ -2203,6 +2209,7 @@ pub fn run() {
                 show_codex: settings.show_codex,
                 show_antigravity: settings.show_antigravity,
                 antigravity_auto_refresh: settings.antigravity_auto_refresh,
+                antigravity_refresh_on_reset: settings.antigravity_refresh_on_reset,
                 antigravity_refresh: crate::antigravity::RefreshState::default(),
                 show_session_window: settings.show_session_window,
                 show_codex_session: settings.show_codex_session.unwrap_or(settings.show_session_window),
@@ -2277,7 +2284,9 @@ pub fn run() {
         };
         SetTimer(hwnd, TIMER_POLL, initial_poll_ms, None);
         schedule_antigravity_refresh(hwnd);
-        if settings.show_antigravity && settings.antigravity_auto_refresh {
+        if settings.show_antigravity
+            && (settings.antigravity_auto_refresh || settings.antigravity_refresh_on_reset)
+        {
             refresh_antigravity(hwnd);
         }
 
@@ -2962,13 +2971,20 @@ fn schedule_countdown_timer() {
         .filter(|section| section.is_current(now))
         .filter_map(|section| poller::time_until_display_change(section.resets_at)).min();
 
-    let ms = min_delay
-        .unwrap_or(Duration::from_secs(60))
-        .as_millis()
-        .max(1000) as u32;
+    let mut delay = min_delay.unwrap_or(Duration::from_secs(60));
+    let watch_resets = s.show_antigravity && s.antigravity_refresh_on_reset;
+    if watch_resets {
+        // Recheck the wall clock after sleep even when only a weekly row is present.
+        delay = delay.min(Duration::from_secs(60));
+    }
+    let refresh_due = watch_resets && s.antigravity_refresh.reset_due(now);
+    drop(state);
 
     unsafe {
-        SetTimer(hwnd, TIMER_COUNTDOWN, ms, None);
+        SetTimer(hwnd, TIMER_COUNTDOWN, delay.as_millis().max(1000) as u32, None);
+    }
+    if refresh_due {
+        refresh_antigravity(hwnd);
     }
 }
 
@@ -3681,13 +3697,20 @@ unsafe extern "system" fn wnd_proc(
                     save_state_settings();
                 }
                 IDM_REFRESH_ANTIGRAVITY => refresh_antigravity(hwnd),
-                IDM_AUTO_REFRESH_ANTIGRAVITY => {
+                IDM_AUTO_REFRESH_ANTIGRAVITY | IDM_REFRESH_ANTIGRAVITY_ON_RESET => {
                     let enabled = lock_state().as_mut().is_some_and(|state| {
-                        state.antigravity_auto_refresh = !state.antigravity_auto_refresh;
-                        state.antigravity_auto_refresh && state.show_antigravity
+                        let option = if id == IDM_AUTO_REFRESH_ANTIGRAVITY {
+                            &mut state.antigravity_auto_refresh
+                        } else {
+                            &mut state.antigravity_refresh_on_reset
+                        };
+                        *option = !*option;
+                        *option && state.show_antigravity
                     });
                     save_state_settings();
-                    schedule_antigravity_refresh(hwnd);
+                    if id == IDM_AUTO_REFRESH_ANTIGRAVITY {
+                        schedule_antigravity_refresh(hwnd);
+                    }
                     if enabled {
                         refresh_antigravity(hwnd);
                     }
@@ -3728,7 +3751,8 @@ unsafe extern "system" fn wnd_proc(
                     save_state_settings();
                     schedule_antigravity_refresh(hwnd);
                     if id == IDM_MODEL_ANTIGRAVITY && lock_state().as_ref()
-                        .is_some_and(|state| state.show_antigravity && state.antigravity_auto_refresh)
+                        .is_some_and(|s| s.show_antigravity
+                            && (s.antigravity_auto_refresh || s.antigravity_refresh_on_reset))
                     {
                         refresh_antigravity(hwnd);
                     }
@@ -4000,8 +4024,8 @@ fn show_context_menu(hwnd: HWND) {
             PCWSTR::from_raw(antigravity_model.as_ptr()),
         );
 
-        let (auto_refresh, refreshing) = lock_state().as_ref()
-            .map(|state| (state.antigravity_auto_refresh, state.antigravity_refresh.in_flight))
+        let (auto_refresh, on_reset, refreshing) = lock_state().as_ref()
+            .map(|s| (s.antigravity_auto_refresh, s.antigravity_refresh_on_reset, s.antigravity_refresh.in_flight))
             .unwrap_or_default();
         let chinese = language == LanguageId::SimplifiedChinese;
         let refresh_menu = CreatePopupMenu().unwrap();
@@ -4013,6 +4037,10 @@ fn show_context_menu(hwnd: HWND) {
         let auto_flags = if auto_refresh { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
         let _ = AppendMenuW(refresh_menu, auto_flags, IDM_AUTO_REFRESH_ANTIGRAVITY as usize,
             PCWSTR::from_raw(auto_label.as_ptr()));
+        let reset_label = native_interop::wide_str(if chinese { "额度重置时自动刷新" } else { "Refresh on quota reset" });
+        let reset_flags = if on_reset { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
+        let _ = AppendMenuW(refresh_menu, reset_flags, IDM_REFRESH_ANTIGRAVITY_ON_RESET as usize,
+            PCWSTR::from_raw(reset_label.as_ptr()));
         let refresh_title = native_interop::wide_str(if chinese { "Antigravity 刷新" } else { "Antigravity refresh" });
         let _ = AppendMenuW(models_menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(models_menu, MF_POPUP, refresh_menu.0 as usize,
@@ -4882,6 +4910,20 @@ mod tests {
   "show_antigravity": false
 }}"#
         )
+    }
+
+    #[test]
+    fn antigravity_reset_refresh_is_opt_in_and_independent_of_periodic_refresh() {
+        let mut settings: SettingsFile = serde_json::from_str(&test_settings_json("zh-CN")).unwrap();
+        assert!(!settings.antigravity_refresh_on_reset);
+        for periodic in [false, true] {
+            settings.antigravity_auto_refresh = periodic;
+            settings.antigravity_refresh_on_reset = true;
+            let saved = serde_json::to_string(&settings).unwrap();
+            let loaded: SettingsFile = serde_json::from_str(&saved).unwrap();
+            assert!(loaded.antigravity_refresh_on_reset);
+            assert_eq!(loaded.antigravity_auto_refresh, periodic);
+        }
     }
 
     #[test]
