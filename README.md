@@ -71,7 +71,7 @@ Enable **Antigravity** under **Monitored services**, then choose **Antigravity r
 You can turn on either or both options under **Antigravity refresh**.
 
 - **Automatic refresh** checks quota at the widget's refresh interval.
-- **Refresh on quota reset** (source build) checks quota when you enable it, at startup, and when the 5-hour or weekly quota resets.
+- **Refresh on quota reset** checks quota when you enable it, at startup, and when the 5-hour or weekly quota resets.
 
 Drag the widget to adjust its position or move it to another taskbar. To select a secondary display, Windows must be set to show a taskbar on that display.
 

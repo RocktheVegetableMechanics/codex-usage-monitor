@@ -18,7 +18,7 @@ Authentication failures pause provider polling until the credential source chang
 
 Install the official Antigravity CLI 1.5.22 or later and sign in with `agy`. In the widget, choose **Monitored services → Antigravity refresh → Refresh now**. If a query fails, the tray tooltip shows the reason and the time of the last successful query, when available.
 
-If a row shows **Waiting** after a reset, choose **Refresh now**. For periodic updates, turn on **Automatic refresh**. Source builds also offer **Refresh on quota reset** to check at startup and when either quota resets. You can enable both options.
+If a row shows **Waiting** after a reset, choose **Refresh now**. Turn on **Refresh on quota reset** to check at startup and when either quota resets. For periodic updates, turn on **Automatic refresh**. You can enable both options.
 
 ## Diagnostic log
 
