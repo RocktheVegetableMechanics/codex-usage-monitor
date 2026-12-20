@@ -79,10 +79,9 @@ pub fn monitor_device(hwnd: HWND) -> Option<String> {
     Some(String::from_utf16_lossy(&info.szDevice[..len]))
 }
 
-pub fn taskbar_tray_left(hwnd: HWND) -> Option<i32> {
-    if let Some(tray) = find_child_window(hwnd, "TrayNotifyWnd") {
-        return get_window_rect_safe(tray).map(|rect| rect.left);
-    }
+/// Only call from a COM worker. Explorer can wait for our embedded window
+/// while FindFirst waits for Explorer to finish rebuilding its XAML tree.
+pub fn xaml_clock_left(hwnd: HWND) -> Option<i32> {
     // Windows 11 secondary taskbars host the clock in XAML, without a HWND.
     // Its automation ID is independent of the user's language.
     unsafe {

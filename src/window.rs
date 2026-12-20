@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +10,9 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
@@ -50,6 +53,8 @@ struct AppState {
     hwnd: SendHwnd,
     taskbar_hwnd: Option<HWND>,
     tray_notify_hwnd: Option<HWND>,
+    clock_refresh: SyncSender<()>,
+    clock_positions: Vec<(HWND, i32)>,
     win_event_hook: Option<HWINEVENTHOOK>,
     is_dark: bool,
     embedded: bool,
@@ -281,6 +286,7 @@ const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
 const WM_APP_TASKBAR_RECOVERY: u32 = WM_APP + 4;
 const WM_APP_BANKED_RESET_COMPLETE: u32 = WM_APP + 5;
+const WM_APP_CLOCK_CHANGED: u32 = WM_APP + 6;
 const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
 
 /// How often the watchdog thread polls for an explorer.exe restart (which
@@ -1104,6 +1110,7 @@ fn attach_to_taskbar(hwnd: HWND, requested_index: usize, preferred_device: Optio
     if let Some(s) = state.as_mut() {
         s.taskbar_hwnd = Some(taskbar.hwnd);
         s.tray_notify_hwnd = tray_notify;
+        let _ = s.clock_refresh.try_send(());
         s.win_event_hook = hook;
         s.taskbar_index = index;
         // A temporary fallback must not replace the user's selected display.
@@ -1145,8 +1152,71 @@ fn taskbar_at_point(pt: POINT) -> Option<(usize, native_interop::TaskbarWindow)>
         })
 }
 
+// Keep UI Automation off both the embedded window thread and the watchdog.
+// One pending refresh covers all layout events during a slow Explorer query.
+fn spawn_clock_worker(mut refresh: impl FnMut() -> bool + Send + 'static) -> SyncSender<()> {
+    let (tx, rx) = sync_channel(1);
+    std::thread::spawn(move || {
+        if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+            diagnose::log("clock worker: COM initialization failed");
+            return;
+        }
+        while rx.recv().is_ok() {
+            // A freshly created taskbar may not have a clock yet. Bound the
+            // retries because Windows can also be configured to hide it.
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
+                }
+                if refresh() { break; }
+            }
+        }
+        unsafe { CoUninitialize(); }
+    });
+    tx
+}
+
+fn refresh_clock_positions(widget: SendHwnd) -> bool {
+    // Include other displays so a cross-monitor drop has its anchor ready.
+    let mut positions = Vec::new();
+    let mut ready = true;
+    for bar in native_interop::find_taskbars() {
+        if native_interop::find_child_window(bar.hwnd, "TrayNotifyWnd").is_some() {
+            continue;
+        }
+        match native_interop::xaml_clock_left(bar.hwnd) {
+            Some(left) if bar.rect.left < left && left < bar.rect.right => {
+                positions.push((bar.hwnd, left));
+            }
+            _ => ready = false,
+        }
+    }
+    let changed = {
+        let mut state = lock_state();
+        let Some(s) = state.as_mut() else { return true; };
+        let changed = s.clock_positions != positions;
+        s.clock_positions = positions;
+        changed
+    };
+    if changed {
+        unsafe {
+            let _ = PostMessageW(widget.to_hwnd(), WM_APP_CLOCK_CHANGED, WPARAM(0), LPARAM(0));
+        }
+    }
+    ready
+}
+
+fn taskbar_tray_left(hwnd: HWND) -> Option<i32> {
+    if let Some(tray) = native_interop::find_child_window(hwnd, "TrayNotifyWnd") {
+        return native_interop::get_window_rect_safe(tray).map(|rect| rect.left);
+    }
+    let state = lock_state();
+    state.as_ref()?.clock_positions.iter()
+        .find_map(|&(bar, left)| (bar == hwnd).then_some(left))
+}
+
 fn tray_left_for_taskbar(taskbar_hwnd: HWND, taskbar_rect: RECT) -> i32 {
-    native_interop::taskbar_tray_left(taskbar_hwnd).unwrap_or(taskbar_rect.right)
+    taskbar_tray_left(taskbar_hwnd).unwrap_or(taskbar_rect.right)
 }
 
 fn clamp_offset_for_taskbar(taskbar_hwnd: HWND, taskbar_rect: RECT, offset: i32) -> i32 {
@@ -2176,11 +2246,14 @@ pub fn run() {
         let mut embedded = false;
 
         {
+            let widget = SendHwnd::from_hwnd(hwnd);
             let mut state = lock_state();
             *state = Some(AppState {
-                hwnd: SendHwnd::from_hwnd(hwnd),
+                hwnd: widget,
                 taskbar_hwnd: None,
                 tray_notify_hwnd: None,
+                clock_refresh: spawn_clock_worker(move || refresh_clock_positions(widget)),
+                clock_positions: Vec::new(),
                 win_event_hook: None,
                 is_dark,
                 embedded: false,
@@ -3171,6 +3244,9 @@ unsafe extern "system" fn on_tray_location_changed(
             }
         };
         if should_reposition {
+            if let Some(s) = lock_state().as_ref() {
+                let _ = s.clock_refresh.try_send(());
+            }
             position_at_taskbar();
             render_layered();
         }
@@ -3209,11 +3285,19 @@ unsafe extern "system" fn wnd_proc(
             recover_taskbar_attachment();
             LRESULT(0)
         }
+        WM_APP_CLOCK_CHANGED => {
+            position_at_taskbar();
+            render_layered();
+            LRESULT(0)
+        }
         WM_APP_BANKED_RESET_COMPLETE => {
             finish_banked_reset(hwnd, wparam.0);
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED_MSG | WM_DPICHANGED_AFTERPARENT | WM_SETTINGCHANGE => {
+            if let Some(s) = lock_state().as_ref() {
+                let _ = s.clock_refresh.try_send(());
+            }
             if msg == WM_DPICHANGED_MSG {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 CURRENT_DPI.store(new_dpi, Ordering::Relaxed);
@@ -3363,13 +3447,12 @@ unsafe extern "system" fn wnd_proc(
             if is_dragging {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                // UI Automation can dispatch messages while waiting for Explorer.
-                // Query the clock bounds before taking the app-state lock.
+                // Read the cached clock bounds before taking the app-state lock.
                 let taskbar_hwnd = {
                     let state = lock_state();
                     state.as_ref().and_then(|s| s.taskbar_hwnd)
                 };
-                let tray_left = taskbar_hwnd.and_then(native_interop::taskbar_tray_left);
+                let tray_left = taskbar_hwnd.and_then(taskbar_tray_left);
                 let move_target = {
                     let mut state = lock_state();
                     let s = match state.as_mut() {
@@ -4792,6 +4875,33 @@ mod tests {
         assert_eq!(reloaded.show_codex_session, Some(false));
         assert_eq!(reloaded.show_antigravity_session, Some(true));
         assert_eq!(reloaded.antigravity_color, AntigravityColor::Rainbow);
+    }
+
+    #[test]
+    fn slow_clock_lookup_does_not_block_layout_and_retries_missing_clock() {
+        use std::sync::mpsc::{channel, TrySendError};
+        let (started, calls) = channel();
+        let (release, blocked) = channel();
+        let mut count = 0;
+        let refresh = spawn_clock_worker(move || {
+            count += 1;
+            started.send((count, std::thread::current().id())).unwrap();
+            if count == 1 {
+                blocked.recv().unwrap();
+                return false;
+            }
+            true
+        });
+        let timeout = Duration::from_secs(5);
+        refresh.try_send(()).unwrap();
+        let (first, worker) = calls.recv_timeout(timeout).unwrap();
+        assert_eq!(first, 1);
+        assert_ne!(worker, std::thread::current().id());
+        refresh.try_send(()).unwrap();
+        assert!(matches!(refresh.try_send(()), Err(TrySendError::Full(()))));
+        release.send(()).unwrap();
+        assert_eq!(calls.recv_timeout(timeout).unwrap(), (2, worker)); // retry
+        assert_eq!(calls.recv_timeout(timeout).unwrap(), (3, worker)); // queued event
     }
 
     #[test]
